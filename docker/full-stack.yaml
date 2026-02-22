@@ -1,0 +1,252 @@
+name: data-stack
+
+# Full stack: 3-node Kafka cluster + processing pipeline + monitoring + Conduktor.
+#
+# Usage:
+#   cp .env.example .env   # then fill in your values
+#   docker compose -f full-stack.yaml up -d
+#   # After kafka-connect is healthy:
+#   ./connect/register-sink.sh
+
+x-kafka-common-env: &kafka-common-env
+  KAFKA_KRAFT_CLUSTER_ID: ${KAFKA_KRAFT_CLUSTER_ID:?set in .env}
+  KAFKA_CFG_PROCESS_ROLES: controller,broker
+  KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_CFG_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+  KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT,PLAINTEXT:PLAINTEXT
+  KAFKA_CFG_LISTENERS: PLAINTEXT://:9090,CONTROLLER://:9091,EXTERNAL://:9092
+  KAFKA_CFG_LOG_DELETE_RETENTION_MS: "2592000000"
+  HOST_EXTERNAL: ${HOST_EXTERNAL:-host.docker.internal}
+
+x-kafka-common: &kafka-common
+  image: bitnamilegacy/kafka:latest
+  restart: unless-stopped
+  healthcheck:
+    test:
+      - CMD-SHELL
+      - bash -c 'exec 3<>/dev/tcp/127.0.0.1/9090'
+    interval: 10s
+    timeout: 3s
+    retries: 20
+
+services:
+
+  # ── Kafka Node 1 ──
+  kafka-1:
+    <<: *kafka-common
+    container_name: kafka-1
+    hostname: kafka-1
+    environment:
+      <<: *kafka-common-env
+      KAFKA_CFG_NODE_ID: "1"
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9091,2@kafka-2:9091,3@kafka-3:9091
+      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://kafka-1:9090,EXTERNAL://${HOST_EXTERNAL}:9092
+    ports:
+      - "9092:9092"
+    volumes:
+      - kafka-1-data:/bitnami/kafka
+
+  # ── Kafka Node 2 ──
+  kafka-2:
+    <<: *kafka-common
+    container_name: kafka-2
+    hostname: kafka-2
+    environment:
+      <<: *kafka-common-env
+      KAFKA_CFG_NODE_ID: "2"
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9091,2@kafka-2:9091,3@kafka-3:9091
+      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://kafka-2:9090,EXTERNAL://${HOST_EXTERNAL}:9094
+    ports:
+      - "9094:9092"
+    volumes:
+      - kafka-2-data:/bitnami/kafka
+    depends_on:
+      - kafka-1
+
+  # ── Kafka Node 3 ──
+  kafka-3:
+    <<: *kafka-common
+    container_name: kafka-3
+    hostname: kafka-3
+    environment:
+      <<: *kafka-common-env
+      KAFKA_CFG_NODE_ID: "3"
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9091,2@kafka-2:9091,3@kafka-3:9091
+      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://kafka-3:9090,EXTERNAL://${HOST_EXTERNAL}:9096
+    ports:
+      - "9096:9092"
+    volumes:
+      - kafka-3-data:/bitnami/kafka
+    depends_on:
+      - kafka-1
+      - kafka-2
+
+  # ── Schema Registry ──
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.6.0
+    container_name: schema-registry
+    ports:
+      - "8081:8081"
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka-1:9090,kafka-2:9090,kafka-3:9090
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+
+  # ── TimescaleDB ──
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: timescaledb
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: ${TIMESCALEDB_USER:?set in .env}
+      POSTGRES_PASSWORD: ${TIMESCALEDB_PASSWORD:?set in .env}
+      POSTGRES_DB: ${TIMESCALEDB_DB:?set in .env}
+    volumes:
+      - timescaledb-data:/var/lib/postgresql/data
+      - ./init-scripts:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${TIMESCALEDB_USER} -d ${TIMESCALEDB_DB}" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Kafka Connect (JDBC Sink) ──
+  kafka-connect:
+    image: confluentinc/cp-kafka-connect:7.6.0
+    container_name: kafka-connect
+    ports:
+      - "8083:8083"
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: kafka-1:9090,kafka-2:9090,kafka-3:9090
+      CONNECT_REST_PORT: 8083
+      CONNECT_REST_ADVERTISED_HOST_NAME: kafka-connect
+
+      CONNECT_GROUP_ID: "trading-connect"
+      CONNECT_CONFIG_STORAGE_TOPIC: "_connect-configs"
+      CONNECT_OFFSET_STORAGE_TOPIC: "_connect-offsets"
+      CONNECT_STATUS_STORAGE_TOPIC: "_connect-status"
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-3}
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-3}
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-3}
+
+      CONNECT_KEY_CONVERTER: "org.apache.kafka.connect.storage.StringConverter"
+      CONNECT_VALUE_CONVERTER: "io.confluent.connect.avro.AvroConverter"
+      CONNECT_VALUE_CONVERTER_SCHEMA_REGISTRY_URL: http://schema-registry:8081
+
+      CONNECT_PLUGIN_PATH: "/usr/share/java,/usr/share/confluent-hub-components"
+    command:
+      - bash
+      - -c
+      - |
+        echo "Installing JDBC Sink connector..."
+        confluent-hub install --no-prompt confluentinc/kafka-connect-jdbc:10.7.6
+        echo "Starting Kafka Connect..."
+        /etc/confluent/docker/run
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD-SHELL", "curl -f http://localhost:8083/connectors || exit 1" ]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  # ── Conduktor PostgreSQL ──
+  cdk-postgres:
+    image: postgres
+    container_name: conduktor-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${CDK_POSTGRES_DB:-conduktor-platform}
+      POSTGRES_USER: ${CDK_POSTGRES_USER:?set in .env}
+      POSTGRES_PASSWORD: ${CDK_POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    volumes:
+      - cdk_pg_data:/var/lib/postgresql
+
+  # ── Conduktor Platform ──
+  conduktor-platform:
+    image: conduktor/conduktor-console
+    container_name: conduktor-platform
+    restart: unless-stopped
+    depends_on:
+      - cdk-postgres
+      - kafka-1
+    ports:
+      - "8088:8080"
+    volumes:
+      - conduktor_data:/var/conduktor
+    environment:
+      CDK_DATABASE_URL: postgresql://${CDK_POSTGRES_USER}:${CDK_POSTGRES_PASSWORD}@cdk-postgres:5432/${CDK_POSTGRES_DB:-conduktor-platform}
+      CDK_MONITORING_CORTEX-URL: http://conduktor-monitoring:9009/
+      CDK_MONITORING_ALERT-MANAGER-URL: http://conduktor-monitoring:9010/
+      CDK_MONITORING_CALLBACK-URL: http://conduktor-platform:8080/monitoring/api/
+      CDK_MONITORING_NOTIFICATIONS-CALLBACK-URL: http://localhost:8088
+
+  # ── Conduktor Monitoring ──
+  conduktor-monitoring:
+    image: conduktor/conduktor-console-cortex
+    container_name: conduktor-monitoring
+    restart: unless-stopped
+    environment:
+      CDK_CONSOLE-URL: http://conduktor-platform:8080
+
+  # ── Prometheus ──
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+
+  # ── Grafana ──
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+      - timescaledb
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      TIMESCALEDB_DB: ${TIMESCALEDB_DB}
+      TIMESCALEDB_USER: ${TIMESCALEDB_USER}
+      TIMESCALEDB_PASSWORD: ${TIMESCALEDB_PASSWORD}
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+
+volumes:
+  kafka-1-data:
+  kafka-2-data:
+  kafka-3-data:
+  timescaledb-data:
+  prometheus-data:
+  grafana-data:
+  cdk_pg_data:
+  conduktor_data:

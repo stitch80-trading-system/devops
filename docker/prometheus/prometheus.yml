@@ -1,0 +1,33 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+
+  - job_name: prometheus
+    static_configs:
+      - targets: [ "localhost:9090" ]
+
+  # Binance Kafka Producer (runs on host, exposes /metrics on port 8085)
+  - job_name: binance-kafka-producer
+    scrape_interval: 5s
+    static_configs:
+      - targets: [ "host.docker.internal:8085" ]
+        labels:
+          app: binance-kafka-producer
+
+  # Trading Data Processing Core (runs on host, exposes /metrics on port 8086)
+  - job_name: trading-data-processing-core
+    scrape_interval: 5s
+    static_configs:
+      - targets: [ "host.docker.internal:8086" ]
+        labels:
+          app: trading-data-processing-core
+
+  # Binance Historical Data Loader (runs on host, exposes /metrics on port 8090)
+  - job_name: binance-historical-data-loader
+    scrape_interval: 5s
+    static_configs:
+      - targets: [ "host.docker.internal:8090" ]
+        labels:
+          app: binance-historical-data-loader

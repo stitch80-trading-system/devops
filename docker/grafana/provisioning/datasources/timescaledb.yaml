@@ -1,0 +1,16 @@
+apiVersion: 1
+
+datasources:
+  - name: TimescaleDB
+    type: grafana-postgresql-datasource
+    access: proxy
+    url: timescaledb:5432
+    database: $TIMESCALEDB_DB
+    user: $TIMESCALEDB_USER
+    secureJsonData:
+      password: $TIMESCALEDB_PASSWORD
+    jsonData:
+      sslmode: disable
+      postgresVersion: 1600
+      timescaledb: true
+    editable: false

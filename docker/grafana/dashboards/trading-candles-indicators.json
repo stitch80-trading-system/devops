@@ -1,0 +1,586 @@
+{
+  "__inputs": [],
+  "__requires": [
+    {
+      "type": "grafana",
+      "id": "grafana",
+      "name": "Grafana",
+      "version": "9.0.0"
+    },
+    {
+      "type": "datasource",
+      "id": "grafana-postgresql-datasource",
+      "name": "PostgreSQL",
+      "version": "1.0.0"
+    },
+    {
+      "type": "panel",
+      "id": "candlestick",
+      "name": "Candlestick",
+      "version": "1.0.0"
+    }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "${DS_TIMESCALEDB}"
+        },
+        "enable": true,
+        "iconColor": "#22c55e",
+        "name": "BUY Signals",
+        "rawQuery": "SELECT open_time AS time, signal || ' (' || signal_type || ')' AS text, 'buy' AS tags FROM enriched_klines WHERE symbol = '$symbol' AND interval = '$interval' AND signal = 'BUY' AND $__timeFilter(open_time) ORDER BY open_time",
+        "target": {
+          "rawSql": "SELECT open_time AS time, signal || ' (' || signal_type || ')' AS text, 'buy' AS tags FROM enriched_klines WHERE symbol = '$symbol' AND interval = '$interval' AND signal = 'BUY' AND $__timeFilter(open_time) ORDER BY open_time"
+        }
+      },
+      {
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "${DS_TIMESCALEDB}"
+        },
+        "enable": true,
+        "iconColor": "#ef4444",
+        "name": "SELL Signals",
+        "rawQuery": "SELECT open_time AS time, signal || ' (' || signal_type || ')' AS text, 'sell' AS tags FROM enriched_klines WHERE symbol = '$symbol' AND interval = '$interval' AND signal = 'SELL' AND $__timeFilter(open_time) ORDER BY open_time",
+        "target": {
+          "rawSql": "SELECT open_time AS time, signal || ' (' || signal_type || ')' AS text, 'sell' AS tags FROM enriched_klines WHERE symbol = '$symbol' AND interval = '$interval' AND signal = 'SELL' AND $__timeFilter(open_time) ORDER BY open_time"
+        }
+      }
+    ]
+  },
+  "description": "Trading candlestick chart with technical indicators, signals, and divergences",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 2,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 100,
+      "title": "Price",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_TIMESCALEDB}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "hideFrom": { "legend": false, "tooltip": false, "viz": false }
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 12, "w": 24, "x": 0, "y": 1 },
+      "id": 1,
+      "options": {},
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_TIMESCALEDB}"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  open_time AS \"time\",\n  open::float8,\n  high::float8,\n  low::float8,\n  close::float8,\n  base_volume::float8 AS volume\nFROM enriched_klines\nWHERE symbol = '$symbol'\n  AND interval = '$interval'\n  AND $__timeFilter(open_time)\nORDER BY open_time",
+          "refId": "OHLCV"
+        }
+      ],
+      "title": "$symbol $interval Candlestick",
+      "type": "candlestick"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_TIMESCALEDB}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed" },
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "ema_20" },
+            "properties": [
+              { "id": "color", "value": { "fixedColor": "#f59e0b", "mode": "fixed" } },
+              { "id": "displayName", "value": "EMA 20" }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "ema_50" },
+            "properties": [
+              { "id": "color", "value": { "fixedColor": "#8b5cf6", "mode": "fixed" } },
+              { "id": "displayName", "value": "EMA 50" }
+            ]
+          }
+        ]
+      },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 13 },
+      "id": 2,
+      "options": {
+        "legend": { "calcs": ["lastNotNull"], "displayMode": "list", "placement": "bottom" },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_TIMESCALEDB}"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  open_time AS \"time\",\n  close::float8,\n  ema_20,\n  ema_50\nFROM enriched_klines\nWHERE symbol = '$symbol'\n  AND interval = '$interval'\n  AND $__timeFilter(open_time)\nORDER BY open_time",
+          "refId": "EMA"
+        }
+      ],
+      "title": "Price + EMA 20 / 50",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 21 },
+      "id": 101,
+      "title": "Volume",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_TIMESCALEDB}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "fixedColor": "#3b82f6", "mode": "fixed" },
+          "custom": {
+            "fillOpacity": 60,
+            "drawStyle": "bars",
+            "lineWidth": 0
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 22 },
+      "id": 3,
+      "options": {
+        "legend": { "displayMode": "hidden" },
+        "tooltip": { "mode": "single" }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_TIMESCALEDB}"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  open_time AS \"time\",\n  base_volume::float8 AS volume\nFROM enriched_klines\nWHERE symbol = '$symbol'\n  AND interval = '$interval'\n  AND $__timeFilter(open_time)\nORDER BY open_time",
+          "refId": "Volume"
+        }
+      ],
+      "title": "Volume",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 28 },
+      "id": 102,
+      "title": "Oscillators",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_TIMESCALEDB}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "thresholdsStyle": { "mode": "line" }
+          },
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "transparent", "value": null },
+              { "color": "rgba(34,197,94,0.15)", "value": 30 },
+              { "color": "transparent", "value": 50 },
+              { "color": "rgba(239,68,68,0.15)", "value": 70 }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "rsi" },
+            "properties": [
+              { "id": "color", "value": { "fixedColor": "#eab308", "mode": "fixed" } },
+              { "id": "displayName", "value": "RSI (14)" }
+            ]
+          }
+        ]
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 29 },
+      "id": 4,
+      "options": {
+        "legend": { "calcs": ["lastNotNull"], "displayMode": "list", "placement": "bottom" },
+        "tooltip": { "mode": "single" }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_TIMESCALEDB}"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  open_time AS \"time\",\n  rsi\nFROM enriched_klines\nWHERE symbol = '$symbol'\n  AND interval = '$interval'\n  AND $__timeFilter(open_time)\nORDER BY open_time",
+          "refId": "RSI"
+        }
+      ],
+      "title": "RSI (14)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_TIMESCALEDB}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "thresholdsStyle": { "mode": "line" }
+          },
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "transparent", "value": null },
+              { "color": "rgba(34,197,94,0.15)", "value": 20 },
+              { "color": "transparent", "value": 50 },
+              { "color": "rgba(239,68,68,0.15)", "value": 80 }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "stoch_k" },
+            "properties": [
+              { "id": "color", "value": { "fixedColor": "#3b82f6", "mode": "fixed" } },
+              { "id": "displayName", "value": "%K" }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "stoch_d" },
+            "properties": [
+              { "id": "color", "value": { "fixedColor": "#f97316", "mode": "fixed" } },
+              { "id": "displayName", "value": "%D" }
+            ]
+          }
+        ]
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 29 },
+      "id": 5,
+      "options": {
+        "legend": { "calcs": ["lastNotNull"], "displayMode": "list", "placement": "bottom" },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_TIMESCALEDB}"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  open_time AS \"time\",\n  stoch_k,\n  stoch_d\nFROM enriched_klines\nWHERE symbol = '$symbol'\n  AND interval = '$interval'\n  AND $__timeFilter(open_time)\nORDER BY open_time",
+          "refId": "Stochastic"
+        }
+      ],
+      "title": "Stochastic (14, 3, 3)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_TIMESCALEDB}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "fillOpacity": 40,
+            "drawStyle": "bars",
+            "lineWidth": 0,
+            "thresholdsStyle": { "mode": "line" }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "#ef4444", "value": null },
+              { "color": "#22c55e", "value": 0 }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "ao" },
+            "properties": [
+              { "id": "displayName", "value": "AO" }
+            ]
+          }
+        ]
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 36 },
+      "id": 6,
+      "options": {
+        "legend": { "calcs": ["lastNotNull"], "displayMode": "list", "placement": "bottom" },
+        "tooltip": { "mode": "single" }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_TIMESCALEDB}"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  open_time AS \"time\",\n  ao\nFROM enriched_klines\nWHERE symbol = '$symbol'\n  AND interval = '$interval'\n  AND $__timeFilter(open_time)\nORDER BY open_time",
+          "refId": "AO"
+        }
+      ],
+      "title": "Awesome Oscillator (5 / 34)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_TIMESCALEDB}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 36 },
+      "id": 7,
+      "options": {
+        "legend": { "calcs": ["lastNotNull"], "displayMode": "list", "placement": "bottom" },
+        "tooltip": { "mode": "single" }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_TIMESCALEDB}"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  open_time AS \"time\",\n  number_of_trades\nFROM enriched_klines\nWHERE symbol = '$symbol'\n  AND interval = '$interval'\n  AND $__timeFilter(open_time)\nORDER BY open_time",
+          "refId": "Trades"
+        }
+      ],
+      "title": "Number of Trades",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 43 },
+      "id": 103,
+      "title": "Signals & Divergences",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_TIMESCALEDB}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "align": "auto",
+            "displayMode": "color-text"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "text", "value": null }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "signal" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  { "type": "value", "options": { "BUY": { "color": "#22c55e", "text": "BUY" }, "SELL": { "color": "#ef4444", "text": "SELL" } } }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 44 },
+      "id": 8,
+      "options": {
+        "showHeader": true,
+        "sortBy": [{ "displayName": "time", "desc": true }]
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_TIMESCALEDB}"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  open_time AS \"time\",\n  signal,\n  signal_type,\n  close::float8 AS price\nFROM enriched_klines\nWHERE symbol = '$symbol'\n  AND interval = '$interval'\n  AND signal IS NOT NULL\n  AND $__timeFilter(open_time)\nORDER BY open_time DESC\nLIMIT 50",
+          "refId": "Signals"
+        }
+      ],
+      "title": "Recent Signals",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_TIMESCALEDB}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "align": "auto",
+            "displayMode": "color-text"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "divergence" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "Bullish": { "color": "#22c55e", "text": "Bullish" },
+                      "Bearish": { "color": "#ef4444", "text": "Bearish" },
+                      "Hidden Bullish": { "color": "#4ade80", "text": "Hidden Bullish" },
+                      "Hidden Bearish": { "color": "#f87171", "text": "Hidden Bearish" }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 44 },
+      "id": 9,
+      "options": {
+        "showHeader": true,
+        "sortBy": [{ "displayName": "time", "desc": true }]
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_TIMESCALEDB}"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  open_time AS \"time\",\n  CASE\n    WHEN bullish_divergence THEN 'Bullish'\n    WHEN bearish_divergence THEN 'Bearish'\n    WHEN hidden_bullish_divergence THEN 'Hidden Bullish'\n    WHEN hidden_bearish_divergence THEN 'Hidden Bearish'\n  END AS divergence,\n  close::float8 AS price,\n  rsi\nFROM enriched_klines\nWHERE symbol = '$symbol'\n  AND interval = '$interval'\n  AND (bullish_divergence OR bearish_divergence OR hidden_bullish_divergence OR hidden_bearish_divergence)\n  AND $__timeFilter(open_time)\nORDER BY open_time DESC\nLIMIT 50",
+          "refId": "Divergences"
+        }
+      ],
+      "title": "Recent Divergences",
+      "type": "table"
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 38,
+  "style": "dark",
+  "tags": [
+    "trading",
+    "candlestick",
+    "indicators",
+    "timescaledb"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "hide": 0,
+        "includeAll": false,
+        "name": "DS_TIMESCALEDB",
+        "options": [],
+        "query": "grafana-postgresql-datasource",
+        "refresh": 1,
+        "type": "datasource"
+      },
+      {
+        "current": { "text": "BTCUSDT", "value": "BTCUSDT" },
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "${DS_TIMESCALEDB}"
+        },
+        "definition": "SELECT DISTINCT symbol FROM enriched_klines ORDER BY symbol",
+        "hide": 0,
+        "includeAll": false,
+        "name": "symbol",
+        "query": "SELECT DISTINCT symbol FROM enriched_klines ORDER BY symbol",
+        "refresh": 2,
+        "type": "query"
+      },
+      {
+        "current": { "text": "1m", "value": "1m" },
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "${DS_TIMESCALEDB}"
+        },
+        "definition": "SELECT DISTINCT interval FROM enriched_klines ORDER BY interval",
+        "hide": 0,
+        "includeAll": false,
+        "name": "interval",
+        "query": "SELECT DISTINCT interval FROM enriched_klines ORDER BY interval",
+        "refresh": 2,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Trading Candles & Indicators",
+  "uid": "trading-candles-indicators",
+  "version": 1
+}
