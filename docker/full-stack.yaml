@@ -16,6 +16,11 @@ x-kafka-common-env: &kafka-common-env
   KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT,PLAINTEXT:PLAINTEXT
   KAFKA_CFG_LISTENERS: PLAINTEXT://:9090,CONTROLLER://:9091,EXTERNAL://:9092
   KAFKA_CFG_LOG_DELETE_RETENTION_MS: "2592000000"
+  # Kafka 4.0 (KIP-1030) changed the default for message.timestamp.after.max.ms
+  # from Long.MAX_VALUE to 3600000 (1 hour). This rejects records with timestamps
+  # more than 1 hour in the future. For historical data reprocessing, records carry
+  # candle close times from years ago; set to Long.MAX_VALUE to allow any timestamp.
+  KAFKA_CFG_LOG_MESSAGE_TIMESTAMP_AFTER_MAX_MS: "9223372036854775807"
   HOST_EXTERNAL: ${HOST_EXTERNAL:-host.docker.internal}
 
 x-kafka-common: &kafka-common

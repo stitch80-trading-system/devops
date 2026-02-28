@@ -24,10 +24,21 @@ CREATE TABLE IF NOT EXISTS enriched_klines (
     ao                  DOUBLE PRECISION,
     ema_20              DOUBLE PRECISION,
     ema_50              DOUBLE PRECISION,
+    atr                 DOUBLE PRECISION,
 
     -- Signals
     signal              TEXT,           -- 'BUY', 'SELL', or NULL
     signal_type         TEXT,           -- 'DIVERGENCE', 'MOMENTUM', 'HIDDEN_DIVERGENCE'
+
+    -- Stop-loss parameters (populated only on signal candles)
+    sl_strategy         TEXT,           -- 'NONE', 'FIXED_PCT', 'ATR', 'TIME_DECAY'
+    sl_pct              DOUBLE PRECISION,  -- SL distance as %
+    sl_price            DOUBLE PRECISION,  -- initial SL price level
+
+    -- Take-profit target levels (populated only on signal candles)
+    tp1_price           DOUBLE PRECISION,  -- conservative target (1:1 R:R)
+    tp2_price           DOUBLE PRECISION,  -- standard target (2× ATR)
+    tp3_price           DOUBLE PRECISION,  -- extended target (3:1 R:R)
 
     -- Divergence flags
     bullish_divergence          BOOLEAN DEFAULT FALSE,
