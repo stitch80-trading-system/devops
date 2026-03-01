@@ -31,3 +31,11 @@ scrape_configs:
       - targets: [ "host.docker.internal:8090" ]
         labels:
           app: binance-historical-data-loader
+
+  # Notification Service (runs on host, exposes /metrics on port 8091)
+  - job_name: notification-service
+    scrape_interval: 5s
+    static_configs:
+      - targets: [ "host.docker.internal:8091" ]
+        labels:
+          app: notification-service
