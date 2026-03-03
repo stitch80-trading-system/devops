@@ -103,6 +103,7 @@
               { "id": "custom.fillOpacity", "value": 0 },
               { "id": "custom.showPoints", "value": "always" },
               { "id": "custom.pointSize", "value": 12 },
+
               { "id": "custom.drawStyle", "value": "points" }
             ]
           },
@@ -114,6 +115,7 @@
               { "id": "custom.fillOpacity", "value": 0 },
               { "id": "custom.showPoints", "value": "always" },
               { "id": "custom.pointSize", "value": 12 },
+
               { "id": "custom.drawStyle", "value": "points" }
             ]
           },
