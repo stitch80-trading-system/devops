@@ -87,7 +87,7 @@ services:
       - kafka-2
 
   # ── Schema Registry ──
-  schema-registry:
+  schema-registry-local:
     image: confluentinc/cp-schema-registry:7.6.0
     container_name: schema-registry
     ports:

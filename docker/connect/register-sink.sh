@@ -81,7 +81,7 @@ curl -X POST "http://${CONNECT_HOST}/connectors" \
       "transforms.convertProcessingTime.unix.precision": "milliseconds",
 
       "transforms.renameFields.type": "org.apache.kafka.connect.transforms.ReplaceField$Value",
-      "transforms.renameFields.renames": "openTime:open_time,closeTime:close_time,baseVolume:base_volume,quoteVolume:quote_volume,numberOfTrades:number_of_trades,stochK:stoch_k,stochD:stoch_d,ema20:ema_20,ema50:ema_50,signalType:signal_type,bullishDivergence:bullish_divergence,bearishDivergence:bearish_divergence,hiddenBullishDivergence:hidden_bullish_divergence,hiddenBearishDivergence:hidden_bearish_divergence,processingTime:processing_time"
+      "transforms.renameFields.renames": "openTime:open_time,closeTime:close_time,baseVolume:base_volume,quoteVolume:quote_volume,numberOfTrades:number_of_trades,stochK:stoch_k,stochD:stoch_d,ema20:ema_20,ema50:ema_50,signalType:signal_type,slStrategy:sl_strategy,slPct:sl_pct,slPrice:sl_price,tp1Price:tp1_price,tp2Price:tp2_price,tp3Price:tp3_price,bullishDivergence:bullish_divergence,bearishDivergence:bearish_divergence,hiddenBullishDivergence:hidden_bullish_divergence,hiddenBearishDivergence:hidden_bearish_divergence,processingTime:processing_time,ema34High:ema_34_high,ema34Close:ema_34_close,ema34Low:ema_34_low,ema8:ema_8,ema21:ema_21,ewSignal:ew_signal,ewSignalType:ew_signal_type,ewSlStrategy:ew_sl_strategy,ewSlPct:ew_sl_pct,ewSlPrice:ew_sl_price,ewTp1Price:ew_tp1_price,ewTp2Price:ew_tp2_price,ewTp3Price:ew_tp3_price"
     }
   }'
 
@@ -138,7 +138,7 @@ curl -X POST "http://${CONNECT_HOST}/connectors" \
       "transforms.convertProcessingTime.unix.precision": "milliseconds",
 
       "transforms.renameFields.type": "org.apache.kafka.connect.transforms.ReplaceField$Value",
-      "transforms.renameFields.renames": "openTime:open_time,closeTime:close_time,baseVolume:base_volume,quoteVolume:quote_volume,numberOfTrades:number_of_trades,stochK:stoch_k,stochD:stoch_d,ema20:ema_20,ema50:ema_50,signalType:signal_type,slStrategy:sl_strategy,slPct:sl_pct,slPrice:sl_price,tp1Price:tp1_price,tp2Price:tp2_price,tp3Price:tp3_price,bullishDivergence:bullish_divergence,bearishDivergence:bearish_divergence,hiddenBullishDivergence:hidden_bullish_divergence,hiddenBearishDivergence:hidden_bearish_divergence,processingTime:processing_time"
+      "transforms.renameFields.renames": "openTime:open_time,closeTime:close_time,baseVolume:base_volume,quoteVolume:quote_volume,numberOfTrades:number_of_trades,stochK:stoch_k,stochD:stoch_d,ema20:ema_20,ema50:ema_50,signalType:signal_type,slStrategy:sl_strategy,slPct:sl_pct,slPrice:sl_price,tp1Price:tp1_price,tp2Price:tp2_price,tp3Price:tp3_price,bullishDivergence:bullish_divergence,bearishDivergence:bearish_divergence,hiddenBullishDivergence:hidden_bullish_divergence,hiddenBearishDivergence:hidden_bearish_divergence,processingTime:processing_time,ema34High:ema_34_high,ema34Close:ema_34_close,ema34Low:ema_34_low,ema8:ema_8,ema21:ema_21,ewSignal:ew_signal,ewSignalType:ew_signal_type,ewSlStrategy:ew_sl_strategy,ewSlPct:ew_sl_pct,ewSlPrice:ew_sl_price,ewTp1Price:ew_tp1_price,ewTp2Price:ew_tp2_price,ewTp3Price:ew_tp3_price"
     }
   }'
 
