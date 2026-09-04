@@ -1,0 +1,65 @@
+groups:
+  - name: monitoring
+    rules:
+      # Verified live 2026-09-04: silent on Docker Desktop for Mac, where node-exporter sees
+      # the LinuxKit VM and reports no "/" mountpoint. Correct for the Linux prod host.
+      - alert: DiskSpaceLow
+        expr: node_filesystem_avail_bytes{mountpoint="/",fstype!~"tmpfs|overlay"}
+              / node_filesystem_size_bytes{mountpoint="/",fstype!~"tmpfs|overlay"} < 0.15
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Root filesystem low on free space"
+          description: "Root filesystem on {{ $labels.instance }} has {{ $value | humanizePercentage }} free (threshold 15%)."
+
+      # Historical loaders are job-driven — up == 0 is their normal idle state
+      # between backfills, not an outage. Excluded here for that reason (see the
+      # matching note on their scrape jobs in prometheus.yml).
+      - alert: ServiceDown
+        expr: up{job!~".*historical-data-loader"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} is down"
+          description: "Prometheus has had no successful scrape of {{ $labels.job }} ({{ $labels.instance }}) for 2m."
+
+      # The first clause guards against a false positive, not a crash: cAdvisor reports
+      # container_spec_memory_limit_bytes = 0 for containers with no memory limit set, and
+      # usage / 0 evaluates to +Inf, not NaN — the query never errors either way. Without
+      # the guard, any container with a positive working set and no limit would divide to
+      # +Inf, and +Inf > 0.90 is true, so it would fire on every unlimited container. (NaN
+      # was never the risk here: NaN > 0.90 is already false.)
+      # Verified live 2026-09-04: cannot fire on Docker Desktop for Mac. cAdvisor cannot reach
+      # the Docker socket there, so it emits no `name` label and this selector matches nothing.
+      # full-stack.yaml also sets no memory limits, so the > 0 guard would filter everything
+      # anyway. Only meaningfully exercisable against prod.yaml on Linux.
+      - alert: ContainerNearMemoryLimit
+        expr: container_spec_memory_limit_bytes{name!=""} > 0
+              and container_memory_working_set_bytes{name!=""}
+                  / container_spec_memory_limit_bytes{name!=""} > 0.90
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Container {{ $labels.name }} near its memory limit"
+          # $value is the left-hand side of the `and` (container_spec_memory_limit_bytes,
+          # in bytes) — not the ratio — because Prometheus's `and` keeps the LHS value.
+          description: "{{ $labels.name }} is above 90% of its {{ $value | humanize1024 }}B memory limit."
+
+      - alert: KafkaConsumerLagGrowing
+        expr: kafka_consumergroup_lag > 1000 and deriv(kafka_consumergroup_lag[15m]) > 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "Consumer lag growing for {{ $labels.consumergroup }}"
+          description: "{{ $labels.consumergroup }} lag on {{ $labels.topic }}/{{ $labels.partition }} is {{ $value }} and still rising."
+
+      # 2h window because live intervals are 1h/4h/1d and a 30m window would fire on
+      # completely normal quiet gaps between candle closes. Re-tune in Phase 5, once
+      # the 94-instrument universe makes candles dense enough for a tighter window.
+      - alert: NoCandlesIngested
+        expr: increase(processing_candles_total{type="processed"}[2h]) == 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "No candles processed in 2h"
+          description: "processing_candles_total{type=\"processed\"} has not increased in 2h — the pipeline may be stalled."

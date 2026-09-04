@@ -1,0 +1,31 @@
+{{/*
+   Telegram message format for the operator alert channel.
+
+   Written for a phone at 3am: environment and severity on the first line, one
+   line per affected instance, one link at the end. Alertmanager's built-in
+   template prints every label and annotation of every alert, which for a group
+   of four runs to about forty lines.
+
+   parse_mode is '' (plain text) in alertmanager.yml, so nothing here needs HTML
+   escaping — and nothing here may rely on HTML either.
+
+   The firing and resolved cases are two separate range blocks on purpose. The
+   summary annotation is written for the firing case ("X is down"), so reusing
+   it under a RESOLVED headline produces a message that contradicts itself.
+*/}}
+
+{{ define "telegram.headline" -}}
+{{ if eq .Status "firing" }}{{ if eq .CommonLabels.severity "critical" }}🔴{{ else }}🟠{{ end }} {{ .CommonLabels.severity | toUpper }}{{ else }}✅ RESOLVED{{ end }} · {{ if .CommonLabels.env }}{{ .CommonLabels.env }}{{ else }}unknown env{{ end }}
+{{- end }}
+
+{{ define "telegram.body" -}}
+{{ template "telegram.headline" . }}
+{{ len .Alerts }} × {{ if .CommonLabels.alertname }}{{ .CommonLabels.alertname }}{{ else }}alerts{{ end }}
+{{ if eq .Status "firing" }}{{ range .Alerts }}
+• {{ if .Annotations.summary }}{{ .Annotations.summary }}{{ else }}{{ .Labels.alertname }}{{ end }}{{ if .Labels.instance }}  ({{ .Labels.instance }}){{ end }}
+{{- end }}{{ else }}{{ range .Alerts }}
+• {{ if .Labels.job }}{{ .Labels.job }}{{ else }}{{ .Labels.alertname }}{{ end }}{{ if .Labels.instance }}  ({{ .Labels.instance }}){{ end }}
+{{- end }}{{ end }}
+
+silence: {{ .ExternalURL }}/#/alerts
+{{- end }}

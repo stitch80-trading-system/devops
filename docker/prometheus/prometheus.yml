@@ -1,6 +1,20 @@
 global:
   scrape_interval: 15s
   evaluation_interval: 15s
+  # Both stacks publish to Alertmanager off the same config template, so without this,
+  # a dev stack pointed at a real bot token would fire alerts indistinguishable from
+  # prod's (see external_labels: env: prod in prometheus.prod.yml).
+  external_labels:
+    env: dev
+
+# Alertmanager receives firing alerts; rule_files is where the alert conditions live.
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: [ "alertmanager:9093" ]
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
 
 scrape_configs:
 
@@ -16,21 +30,48 @@ scrape_configs:
         labels:
           app: binance-kafka-producer
 
-  # Trading Data Processing Core (runs on host, exposes /metrics on port 8086)
+  # Hyperliquid Kafka Producer (runs on host, exposes /metrics on port 8087)
+  - job_name: hyperliquid-kafka-producer
+    scrape_interval: 5s
+    static_configs:
+      - targets: [ "host.docker.internal:8087" ]
+        labels:
+          app: hyperliquid-kafka-producer
+
+  # Trading Data Processing Core (runs on host, exposes /metrics on port 9190 —
+  # app.metrics.port in application.conf. This used to point at 8086, which nothing
+  # listens on.)
   - job_name: trading-data-processing-core
     scrape_interval: 5s
     static_configs:
-      - targets: [ "host.docker.internal:8086" ]
+      - targets: [ "host.docker.internal:9190" ]
         labels:
           app: trading-data-processing-core
 
-  # Binance Historical Data Loader (runs on host, exposes /metrics on port 8090)
+  # Binance Historical Data Loader (runs on host). Spring Boot Actuator with
+  # management.endpoints.web.base-path=/, so Prometheus metrics live at /prometheus,
+  # not /actuator/prometheus and not the plain-Prometheus-client default /metrics.
+  # Job-driven — only running during a backfill, so `up == 0` is normal when idle
+  # (excluded from the ServiceDown alert for the same reason).
   - job_name: binance-historical-data-loader
     scrape_interval: 5s
+    metrics_path: /prometheus
     static_configs:
       - targets: [ "host.docker.internal:8090" ]
         labels:
           app: binance-historical-data-loader
+
+  # Hyperliquid Historical Data Loader (runs on host, port 8092 — moved off 8091 to
+  # stop colliding with notification-service's metrics port). Same Actuator
+  # base-path as the Binance loader: metrics live at /prometheus. Job-driven —
+  # `up == 0` is normal when idle.
+  - job_name: hyperliquid-historical-data-loader
+    scrape_interval: 5s
+    metrics_path: /prometheus
+    static_configs:
+      - targets: [ "host.docker.internal:8092" ]
+        labels:
+          app: hyperliquid-historical-data-loader
 
   # Notification Service (runs on host, exposes /metrics on port 8091)
   - job_name: notification-service
@@ -39,3 +80,32 @@ scrape_configs:
       - targets: [ "host.docker.internal:8091" ]
         labels:
           app: notification-service
+
+  # node-exporter — host CPU, memory, disk, network. JVM metrics alone can't say
+  # whether the box itself is under pressure.
+  - job_name: node
+    static_configs:
+      - targets: [ "node-exporter:9100" ]
+
+  # cAdvisor — per-container CPU/memory, so a runaway container shows up before it
+  # takes the whole host down.
+  - job_name: cadvisor
+    static_configs:
+      - targets: [ "cadvisor:8080" ]
+
+  # Kafka broker + consumer-group metrics (lag, ISR, etc.) — none of this is exposed
+  # by the brokers themselves.
+  - job_name: kafka
+    static_configs:
+      - targets: [ "kafka-exporter:9308" ]
+
+  # TimescaleDB metrics — connections, transactions, replication lag.
+  - job_name: postgres
+    static_configs:
+      - targets: [ "postgres-exporter:9187" ]
+
+  # Alertmanager's own metrics (notifications sent/failed, silences) — so a broken
+  # alert path doesn't fail silently.
+  - job_name: alertmanager
+    static_configs:
+      - targets: [ "alertmanager:9093" ]

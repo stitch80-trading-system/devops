@@ -217,6 +217,79 @@ services:
     environment:
       CDK_CONSOLE-URL: http://conduktor-platform:8080
 
+  # ── node-exporter ──
+  node-exporter:
+    image: prom/node-exporter:latest
+    container_name: node-exporter
+    restart: unless-stopped
+    pid: host
+    volumes:
+      # No `rslave` here, unlike prod.yaml. Docker Desktop for Mac cannot satisfy it —
+      # the host root is neither a shared nor a slave mount, and the container refuses to
+      # start with "path / is mounted on / but it is not a shared or slave mount". Plain
+      # `ro` works on both macOS and Linux; the only thing given up is visibility of
+      # filesystems mounted after the container starts, which a dev box does not need.
+      # prod.yaml keeps rslave because it runs on Linux, where it is both valid and correct.
+      - /:/host:ro
+    command:
+      - --path.rootfs=/host
+      - --collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)
+
+  # ── cAdvisor ──
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:latest
+    container_name: cadvisor
+    restart: unless-stopped
+    # Needs direct access to cgroups and the Docker daemon's own state to report
+    # per-container stats — cAdvisor's documented requirement, not a choice made here.
+    privileged: true
+    devices:
+      - /dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+
+  # ── Kafka exporter ──
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:latest
+    container_name: kafka-exporter
+    restart: unless-stopped
+    command:
+      # 9090, not 9092: 9092 is the EXTERNAL listener, and KAFKA_CFG_ADVERTISED_LISTENERS
+      # (kafka-common-env / per-broker overrides above) advertises it as
+      # ${HOST_EXTERNAL}:9092. A container dialing 9092 gets handed back that external
+      # address and reconnects to the wrong place — connection refused forever, kafka_*
+      # metrics never appear, and KafkaConsumerLagGrowing silently never evaluates. 9090
+      # is the in-network PLAINTEXT listener every other in-compose client uses (see
+      # schema-registry and kafka-connect above).
+      - "--kafka.server=kafka-1:9090"
+      - "--kafka.server=kafka-2:9090"
+      - "--kafka.server=kafka-3:9090"
+    depends_on:
+      # service_healthy, not the plain list form. The plain form waits only for the
+      # containers to start, so the exporter dials brokers that are not yet accepting
+      # connections, exits fatally, and is rescued only by the restart policy. Verified
+      # 2026-09-04: every stack boot produced one crash before this.
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
+
+  # ── Postgres exporter ──
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:latest
+    container_name: postgres-exporter
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_NAME: "postgresql://${TIMESCALEDB_USER}:${TIMESCALEDB_PASSWORD}@timescaledb:5432/${TIMESCALEDB_DB}?sslmode=disable"
+    depends_on:
+      - timescaledb
+
   # ── Prometheus ──
   prometheus:
     image: prom/prometheus:latest
@@ -225,12 +298,34 @@ services:
       - "9090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules:/etc/prometheus/rules:ro
       - prometheus-data:/prometheus
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=7d
       - --web.enable-lifecycle
+      # Without this, Prometheus builds the Source: link in every alert from its own
+      # container hostname (e.g. http://5abf555cad51:9090/...), which resolves nowhere
+      # from a browser — so the one link in the alert is dead exactly when it is needed.
+      - --web.external-url=${PROMETHEUS_EXTERNAL_URL:-http://localhost:9090}
+
+  # ── Alertmanager ──
+  alertmanager:
+    image: prom/alertmanager:latest
+    container_name: alertmanager
+    restart: unless-stopped
+    ports:
+      - "9093:9093"
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      # Same reason as Prometheus: the silence links Alertmanager puts in
+      # notifications are built from this.
+      - --web.external-url=${ALERTMANAGER_EXTERNAL_URL:-http://localhost:9093}
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./alertmanager/templates:/etc/alertmanager/templates:ro
+      - alertmanager-data:/alertmanager
 
   # ── Grafana ──
   grafana:
@@ -240,13 +335,13 @@ services:
       - "3000:3000"
     depends_on:
       - prometheus
-      - timescaledb
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set in .env}
       GF_USERS_ALLOW_SIGN_UP: "false"
-      TIMESCALEDB_DB: ${TIMESCALEDB_DB}
-      TIMESCALEDB_USER: ${TIMESCALEDB_USER}
-      TIMESCALEDB_PASSWORD: ${TIMESCALEDB_PASSWORD}
+      # Resolves $PROM_SCRAPE_INTERVAL in the Prometheus datasource, which drives
+      # $__rate_interval in every dashboard. Must match this stack's slowest scrape
+      # interval (dev global scrape_interval).
+      PROM_SCRAPE_INTERVAL: 15s
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
@@ -261,3 +356,4 @@ volumes:
   grafana-data:
   cdk_pg_data:
   conduktor_data:
+  alertmanager-data:

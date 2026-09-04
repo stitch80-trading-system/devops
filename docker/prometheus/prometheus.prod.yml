@@ -1,18 +1,33 @@
 # Production scrape config.
 #
 # Differences from prometheus.yml (dev):
-#   • 30s scrape instead of 5s — 6x less series churn for metrics that move on candle closes
-#   • trading-data-processing-core corrected to :9190 (dev config points at :8086, which
-#     nothing listens on — see app.metrics.port in its application.conf)
-#   • hyperliquid-kafka-producer added (:8087) — missing from the dev config entirely
-#   • historical data loaders dropped — they are not run on production
-#   • node-exporter added for host CPU/RAM/disk
+#   • 30s scrape/evaluation interval everywhere, vs dev's 15s global with a 5s override on
+#     every host-JVM job — 6x less series churn for the metrics that move on candle closes
+#   • historical data loaders dropped — they are not run on production. (Dev keeps both;
+#     they are job-driven, so `up == 0` there is normal when idle, not an outage.)
+#   • external_labels: env: prod instead of env: dev — both stacks render alerts through the
+#     same Alertmanager config template, so this label is what keeps a dev alert from
+#     looking indistinguishable from a real production one.
+#
+# Every job that exists in both files uses the same job_name and target port, so a query
+# written against one stack runs unchanged on the other. The one label difference: the
+# `node` job here carries host="trading-prod", which dev's does not —
+# see prometheus.yml for the per-job reasoning (metrics paths, port history, etc.).
 
 global:
   scrape_interval: 30s
   evaluation_interval: 30s
   external_labels:
     env: prod
+
+# Alertmanager receives firing alerts; rule_files is where the alert conditions live.
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
 
 scrape_configs:
 
@@ -26,6 +41,28 @@ scrape_configs:
       - targets: ["node-exporter:9100"]
         labels:
           host: trading-prod
+
+  # Per-container CPU/memory/network — same reasoning as node, one level down.
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["cadvisor:8080"]
+
+  # Kafka broker + consumer-group metrics (lag, ISR, etc.) — not exposed by the
+  # brokers themselves.
+  - job_name: kafka
+    static_configs:
+      - targets: ["kafka-exporter:9308"]
+
+  # TimescaleDB metrics — connections, transactions, replication lag.
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+
+  # Alertmanager's own metrics — self-monitoring, so a broken alert path doesn't
+  # fail silently.
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]
 
   # ── Host JVMs ──
   # These run on the host, not in compose, so they are reached through the

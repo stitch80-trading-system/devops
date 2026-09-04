@@ -217,6 +217,7 @@ services:
       - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus/prometheus.prod.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules:/etc/prometheus/rules:ro
       - prometheus-data:/prometheus
     # host.docker.internal is a Docker Desktop nicety; on a Linux server it has to be
     # mapped explicitly or every host-JVM scrape target fails to resolve.
@@ -230,6 +231,9 @@ services:
       - --storage.tsdb.retention.time=30d
       - --storage.tsdb.retention.size=4GB
       - --web.enable-lifecycle
+      # See full-stack.yaml. localhost is correct here too: the port is bound to loopback
+      # and reached through the SSH tunnel documented in PRODUCTION.md.
+      - --web.external-url=${PROMETHEUS_EXTERNAL_URL:-http://localhost:9090}
     deploy:
       resources:
         limits:
@@ -255,6 +259,98 @@ services:
         limits:
           memory: 128M
 
+  # ── cAdvisor ──────────────────────────────────────────────────────────────
+  # Per-container CPU/memory/network — node-exporter sees the host as a whole, this
+  # is the breakdown by container. Needs direct access to cgroups and the Docker
+  # daemon's own state; that is cAdvisor's documented requirement, not a choice made
+  # here.
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:latest
+    container_name: cadvisor
+    restart: unless-stopped
+    logging: *default-logging
+    privileged: true
+    devices:
+      - /dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  # ── Kafka exporter ────────────────────────────────────────────────────────
+  # Broker + consumer-group metrics (lag, ISR, etc.) — the brokers don't expose
+  # Prometheus metrics themselves. One broker here, unlike full-stack.yaml's three.
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:latest
+    container_name: kafka-exporter
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      # 9090, not 9092: 9092 is the EXTERNAL listener, and KAFKA_CFG_ADVERTISED_LISTENERS
+      # (above) advertises it as ${HOST_EXTERNAL:-localhost}:9092. A container dialing
+      # 9092 gets handed back "localhost:9092" and reconnects to its own loopback —
+      # connection refused forever, kafka_* metrics never appear, and KafkaConsumerLagGrowing
+      # silently never evaluates. 9090 is the in-network PLAINTEXT listener every other
+      # in-compose client uses (see schema-registry and kafka-connect above).
+      - "--kafka.server=kafka-1:9090"
+    depends_on:
+      # service_healthy, not the plain list form — see full-stack.yaml for why.
+      kafka-1:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+
+  # ── Postgres exporter ─────────────────────────────────────────────────────
+  # TimescaleDB connection/transaction/replication metrics. DATA_SOURCE_NAME is the
+  # exporter's own connection, separate from the Kafka Connect JDBC sink's.
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:latest
+    container_name: postgres-exporter
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      DATA_SOURCE_NAME: "postgresql://${TIMESCALEDB_USER}:${TIMESCALEDB_PASSWORD}@timescaledb:5432/${TIMESCALEDB_DB}?sslmode=disable"
+    depends_on:
+      - timescaledb
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+
+  # ── Alertmanager ──────────────────────────────────────────────────────────
+  # Routes firing alerts to Telegram. alertmanager.yml is bind-mounted directly rather
+  # than templated through the environment like the rest of this stack, because
+  # Alertmanager does no ${VAR} substitution — the bot token has to live in the file
+  # itself. See docker/alertmanager/alertmanager.yml.example.
+  alertmanager:
+    image: prom/alertmanager:latest
+    container_name: alertmanager
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "127.0.0.1:9093:9093"
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      # Same reason as Prometheus: the silence links Alertmanager puts in
+      # notifications are built from this.
+      - --web.external-url=${ALERTMANAGER_EXTERNAL_URL:-http://localhost:9093}
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./alertmanager/templates:/etc/alertmanager/templates:ro
+      - alertmanager-data:/alertmanager
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
   # ── Grafana ───────────────────────────────────────────────────────────────
   grafana:
     image: grafana/grafana:latest
@@ -265,14 +361,14 @@ services:
       - "127.0.0.1:3000:3000"
     depends_on:
       - prometheus
-      - timescaledb
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set in .env.prod}
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
-      TIMESCALEDB_DB: ${TIMESCALEDB_DB}
-      TIMESCALEDB_USER: ${TIMESCALEDB_USER}
-      TIMESCALEDB_PASSWORD: ${TIMESCALEDB_PASSWORD}
+      # Resolves $PROM_SCRAPE_INTERVAL in the Prometheus datasource, which drives
+      # $__rate_interval in every dashboard. Must match this stack's slowest scrape
+      # interval (prod scrape_interval).
+      PROM_SCRAPE_INTERVAL: 30s
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
@@ -288,3 +384,4 @@ volumes:
   prometheus-data:
   grafana-data:
   connect-plugins:
+  alertmanager-data:

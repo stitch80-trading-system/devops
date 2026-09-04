@@ -7,3 +7,11 @@ datasources:
     url: http://prometheus:9090
     isDefault: true
     editable: false
+    jsonData:
+      # Feeds Grafana's $__rate_interval, which every rate() in every dashboard uses.
+      # Grafana picks max(4 x this, current step), so the window can never fall below the
+      # four samples rate() needs to survive a missed scrape. Set per stack because the two
+      # stacks scrape at different speeds: dev 15s (global; app jobs override to 5s, and a
+      # larger value here is always safe), prod 30s. Substituted from the grafana service's
+      # environment in full-stack.yaml / prod.yaml.
+      timeInterval: $PROM_SCRAPE_INTERVAL

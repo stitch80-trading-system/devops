@@ -17,7 +17,7 @@
   "annotations": {
     "list": []
   },
-  "description": "Notification Service — signal delivery, Telegram, and JVM metrics",
+  "description": "Notification Service — signal delivery, Telegram, and JVM metrics. This page owns the full detail for this service; Monitoring — Pipeline repeats only a compact cross-service summary.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -72,7 +72,7 @@
       },
       "targets": [
         {
-          "expr": "rate(notification_signals_received_total{job=\"notification-service\"}[1m])",
+          "expr": "rate(notification_signals_received_total{job=\"notification-service\"}[$__rate_interval])",
           "legendFormat": "Signals received / s"
         }
       ],
@@ -114,11 +114,11 @@
       },
       "targets": [
         {
-          "expr": "rate(notification_sent_total{job=\"notification-service\", status=\"sent\"}[1m])",
+          "expr": "rate(notification_sent_total{job=\"notification-service\", status=\"sent\"}[$__rate_interval])",
           "legendFormat": "Sent / s"
         },
         {
-          "expr": "rate(notification_sent_total{job=\"notification-service\", status=\"failed\"}[1m])",
+          "expr": "rate(notification_sent_total{job=\"notification-service\", status=\"failed\"}[$__rate_interval])",
           "legendFormat": "Failed / s"
         }
       ],
@@ -160,15 +160,15 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.50, rate(notification_delivery_latency_seconds_bucket{job=\"notification-service\"}[5m]))",
+          "expr": "histogram_quantile(0.50, rate(notification_delivery_latency_seconds_bucket{job=\"notification-service\"}[$__rate_interval]))",
           "legendFormat": "p50"
         },
         {
-          "expr": "histogram_quantile(0.95, rate(notification_delivery_latency_seconds_bucket{job=\"notification-service\"}[5m]))",
+          "expr": "histogram_quantile(0.95, rate(notification_delivery_latency_seconds_bucket{job=\"notification-service\"}[$__rate_interval]))",
           "legendFormat": "p95"
         },
         {
-          "expr": "histogram_quantile(0.99, rate(notification_delivery_latency_seconds_bucket{job=\"notification-service\"}[5m]))",
+          "expr": "histogram_quantile(0.99, rate(notification_delivery_latency_seconds_bucket{job=\"notification-service\"}[$__rate_interval]))",
           "legendFormat": "p99"
         }
       ],
@@ -374,208 +374,362 @@
       "type": "stat"
     },
     {
-      "collapsed": false,
+      "collapsed": true,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 15
       },
-      "id": 102,
-      "title": "JVM Memory",
-      "type": "row"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
+      "id": 200,
+      "title": "Process health",
+      "type": "row",
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
           },
-          "unit": "bytes"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 16
-      },
-      "id": 10,
-      "options": {
-        "legend": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "single"
-        }
-      },
-      "targets": [
-        {
-          "expr": "jvm_memory_used_bytes{job=\"notification-service\", area=\"heap\"}",
-          "legendFormat": "Used heap ({{id}})"
-        },
-        {
-          "expr": "jvm_memory_max_bytes{job=\"notification-service\", area=\"heap\"}",
-          "legendFormat": "Max heap ({{id}})"
-        }
-      ],
-      "title": "JVM Heap Memory",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "unit": "short",
+              "mappings": [
+                {
+                  "type": "value",
+                  "options": {
+                    "0": {
+                      "text": "DOWN"
+                    },
+                    "1": {
+                      "text": "UP"
+                    }
+                  }
+                }
+              ],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  },
+                  {
+                    "color": "green",
+                    "value": 1
+                  }
+                ]
+              }
+            },
+            "overrides": []
           },
-          "unit": "bytes"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 16
-      },
-      "id": 11,
-      "options": {
-        "legend": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "single"
-        }
-      },
-      "targets": [
-        {
-          "expr": "jvm_memory_used_bytes{job=\"notification-service\", area=\"nonheap\"}",
-          "legendFormat": "Used non-heap ({{id}})"
-        }
-      ],
-      "title": "JVM Non-Heap Memory",
-      "type": "timeseries"
-    },
-    {
-      "collapsed": false,
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 24
-      },
-      "id": 103,
-      "title": "JVM GC & Threads",
-      "type": "row"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
+          "gridPos": {
+            "h": 5,
+            "w": 12,
+            "x": 0,
+            "y": 16
           },
-          "unit": "s"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 25
-      },
-      "id": 20,
-      "options": {
-        "legend": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "single"
-        }
-      },
-      "targets": [
-        {
-          "expr": "rate(jvm_gc_pause_seconds_sum{job=\"notification-service\"}[1m]) / rate(jvm_gc_pause_seconds_count{job=\"notification-service\"}[1m])",
-          "legendFormat": "Avg GC pause ({{action}} {{cause}})"
-        }
-      ],
-      "title": "GC Pause Duration (avg per minute)",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
+          "id": 201,
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            },
+            "orientation": "auto",
+            "textMode": "auto",
+            "colorMode": "background"
           },
-          "unit": "short"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 25
-      },
-      "id": 21,
-      "options": {
-        "legend": {
-          "calcs": [
-            "lastNotNull"
+          "targets": [
+            {
+              "expr": "up{job=\"notification-service\"}",
+              "legendFormat": "Up"
+            }
           ],
-          "displayMode": "list",
-          "placement": "bottom"
+          "title": "Up",
+          "type": "stat"
         },
-        "tooltip": {
-          "mode": "single"
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "unit": "s",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 5,
+            "w": 12,
+            "x": 12,
+            "y": 16
+          },
+          "id": 202,
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            },
+            "orientation": "auto",
+            "textMode": "auto",
+            "colorMode": "value"
+          },
+          "targets": [
+            {
+              "expr": "process_uptime_seconds{job=\"notification-service\"}",
+              "legendFormat": "Uptime"
+            }
+          ],
+          "title": "Uptime",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "unit": "bytes"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 21
+          },
+          "id": 203,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom"
+            },
+            "tooltip": {
+              "mode": "single"
+            }
+          },
+          "targets": [
+            {
+              "expr": "jvm_memory_used_bytes{job=\"notification-service\", area=\"heap\"}",
+              "legendFormat": "Used ({{id}})"
+            },
+            {
+              "expr": "jvm_memory_max_bytes{job=\"notification-service\", area=\"heap\"}",
+              "legendFormat": "Max ({{id}})"
+            }
+          ],
+          "title": "JVM Heap Used vs Max",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "unit": "bytes"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 21
+          },
+          "id": 204,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom"
+            },
+            "tooltip": {
+              "mode": "single"
+            }
+          },
+          "targets": [
+            {
+              "expr": "jvm_memory_used_bytes{job=\"notification-service\", area=\"nonheap\"}",
+              "legendFormat": "{{id}}"
+            }
+          ],
+          "title": "JVM Non-Heap",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 29
+          },
+          "id": 205,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom"
+            },
+            "tooltip": {
+              "mode": "single"
+            }
+          },
+          "targets": [
+            {
+              "expr": "jvm_threads_live_threads{job=\"notification-service\"}",
+              "legendFormat": "Live threads"
+            },
+            {
+              "expr": "jvm_threads_daemon_threads{job=\"notification-service\"}",
+              "legendFormat": "Daemon threads"
+            },
+            {
+              "expr": "jvm_threads_peak_threads{job=\"notification-service\"}",
+              "legendFormat": "Peak threads"
+            }
+          ],
+          "title": "JVM Threads",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 29
+          },
+          "id": 206,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom"
+            },
+            "tooltip": {
+              "mode": "single"
+            }
+          },
+          "targets": [
+            {
+              "expr": "rate(jvm_gc_pause_seconds_sum{job=\"notification-service\"}[$__rate_interval]) / rate(jvm_gc_pause_seconds_count{job=\"notification-service\"}[$__rate_interval])",
+              "legendFormat": "{{action}} {{cause}}"
+            }
+          ],
+          "title": "GC Pause Duration (avg)",
+          "type": "timeseries",
+          "description": "Average duration of a single GC pause, in seconds — total pause time divided by the number of pauses. The [5m] window is the lookback used to compute the rate, not the unit of the result. It must stay well above the scrape interval: at production's 30s scrape a [1m] window holds only two samples, so one missed scrape blanks the panel."
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "unit": "percentunit",
+              "min": 0,
+              "max": 1
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 37
+          },
+          "id": 207,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom"
+            },
+            "tooltip": {
+              "mode": "single"
+            }
+          },
+          "targets": [
+            {
+              "expr": "process_cpu_usage{job=\"notification-service\"}",
+              "legendFormat": "Process CPU"
+            },
+            {
+              "expr": "system_cpu_usage{job=\"notification-service\"}",
+              "legendFormat": "System CPU"
+            }
+          ],
+          "title": "CPU Usage",
+          "type": "timeseries"
         }
-      },
-      "targets": [
-        {
-          "expr": "jvm_threads_live_threads{job=\"notification-service\"}",
-          "legendFormat": "Live threads"
-        },
-        {
-          "expr": "jvm_threads_daemon_threads{job=\"notification-service\"}",
-          "legendFormat": "Daemon threads"
-        },
-        {
-          "expr": "jvm_threads_peak_threads{job=\"notification-service\"}",
-          "legendFormat": "Peak threads"
-        }
-      ],
-      "title": "JVM Threads",
-      "type": "timeseries"
+      ]
     }
   ],
   "refresh": "10s",
