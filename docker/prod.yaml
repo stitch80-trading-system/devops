@@ -344,6 +344,7 @@ services:
       - --web.external-url=http://localhost:9093
     volumes:
       - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./alertmanager/templates:/etc/alertmanager/templates:ro
       - alertmanager-data:/alertmanager
     deploy:
       resources:

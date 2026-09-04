@@ -10,6 +10,9 @@
 # alerts through the signal path would mean a dead notification-service has no way to
 # report that it is dead.
 
+templates:
+  - /etc/alertmanager/templates/*.tmpl
+
 route:
   receiver: telegram-admin
   group_by: ['alertname']
@@ -30,3 +33,6 @@ receivers:
         # that trap entirely; switch back to HTML only alongside escaping every annotation.
         parse_mode: ''
         send_resolved: true
+        # Custom format — see templates/telegram.tmpl. Without this Alertmanager
+        # uses its built-in template, which prints every label of every alert.
+        message: '{{ template "telegram.body" . }}'
