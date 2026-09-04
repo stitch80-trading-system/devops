@@ -1,12 +1,16 @@
 # Production scrape config.
 #
 # Differences from prometheus.yml (dev):
-#   • 30s scrape instead of 5s — 6x less series churn for metrics that move on candle closes
-#   • trading-data-processing-core corrected to :9190 (dev config points at :8086, which
-#     nothing listens on — see app.metrics.port in its application.conf)
-#   • hyperliquid-kafka-producer added (:8087) — missing from the dev config entirely
-#   • historical data loaders dropped — they are not run on production
-#   • node-exporter added for host CPU/RAM/disk
+#   • 30s scrape/evaluation interval everywhere, vs dev's 15s global with a 5s override on
+#     every host-JVM job — 6x less series churn for the metrics that move on candle closes
+#   • historical data loaders dropped — they are not run on production. (Dev keeps both;
+#     they are job-driven, so `up == 0` there is normal when idle, not an outage.)
+#   • external_labels: env: prod instead of env: dev — both stacks render alerts through the
+#     same Alertmanager config template, so this label is what keeps a dev alert from
+#     looking indistinguishable from a real production one.
+#
+# Every job that exists in both files uses the same job_name, target port, and labels —
+# see prometheus.yml for the per-job reasoning (metrics paths, port history, etc.).
 
 global:
   scrape_interval: 30s

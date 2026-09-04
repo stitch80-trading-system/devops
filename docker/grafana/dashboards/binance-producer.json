@@ -342,7 +342,7 @@
       },
       "targets": [
         {
-          "expr": "process_uptime_seconds",
+          "expr": "process_uptime_seconds{job=\"binance-kafka-producer\"}",
           "legendFormat": "Uptime"
         }
       ],
@@ -396,11 +396,11 @@
       },
       "targets": [
         {
-          "expr": "jvm_memory_used_bytes{area=\"heap\"}",
+          "expr": "jvm_memory_used_bytes{job=\"binance-kafka-producer\", area=\"heap\"}",
           "legendFormat": "Used heap ({{id}})"
         },
         {
-          "expr": "jvm_memory_max_bytes{area=\"heap\"}",
+          "expr": "jvm_memory_max_bytes{job=\"binance-kafka-producer\", area=\"heap\"}",
           "legendFormat": "Max heap ({{id}})"
         }
       ],
@@ -442,7 +442,7 @@
       },
       "targets": [
         {
-          "expr": "jvm_memory_used_bytes{area=\"nonheap\"}",
+          "expr": "jvm_memory_used_bytes{job=\"binance-kafka-producer\", area=\"nonheap\"}",
           "legendFormat": "Used non-heap ({{id}})"
         }
       ],
@@ -496,7 +496,7 @@
       },
       "targets": [
         {
-          "expr": "rate(jvm_gc_pause_seconds_sum[1m]) / rate(jvm_gc_pause_seconds_count[1m])",
+          "expr": "rate(jvm_gc_pause_seconds_sum{job=\"binance-kafka-producer\"}[1m]) / rate(jvm_gc_pause_seconds_count{job=\"binance-kafka-producer\"}[1m])",
           "legendFormat": "Avg GC pause ({{action}} {{cause}})"
         }
       ],
@@ -538,15 +538,15 @@
       },
       "targets": [
         {
-          "expr": "jvm_threads_live_threads",
+          "expr": "jvm_threads_live_threads{job=\"binance-kafka-producer\"}",
           "legendFormat": "Live threads"
         },
         {
-          "expr": "jvm_threads_daemon_threads",
+          "expr": "jvm_threads_daemon_threads{job=\"binance-kafka-producer\"}",
           "legendFormat": "Daemon threads"
         },
         {
-          "expr": "jvm_threads_peak_threads",
+          "expr": "jvm_threads_peak_threads{job=\"binance-kafka-producer\"}",
           "legendFormat": "Peak threads"
         }
       ],
@@ -602,11 +602,11 @@
       },
       "targets": [
         {
-          "expr": "process_cpu_usage",
+          "expr": "process_cpu_usage{job=\"binance-kafka-producer\"}",
           "legendFormat": "Process CPU"
         },
         {
-          "expr": "system_cpu_usage",
+          "expr": "system_cpu_usage{job=\"binance-kafka-producer\"}",
           "legendFormat": "System CPU"
         }
       ],
@@ -648,7 +648,7 @@
       },
       "targets": [
         {
-          "expr": "system_cpu_count",
+          "expr": "system_cpu_count{job=\"binance-kafka-producer\"}",
           "legendFormat": "Available CPUs"
         }
       ],

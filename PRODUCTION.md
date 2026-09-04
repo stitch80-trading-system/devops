@@ -18,7 +18,7 @@ share volumes or container names.
 | Ports | published on all interfaces | bound to `127.0.0.1` only |
 | Backtest branch | on | off (`KAFKA_BACKTEST_BRANCH_ENABLED=false`) |
 | Backtest JDBC sink | registered | not registered |
-| Prometheus | 5s scrape, 7d retention | 30s scrape, 30d retention, + node-exporter |
+| Prometheus | 5s scrape, 7d retention | 30s scrape, 30d retention |
 | Historical data loaders | run on demand | not deployed |
 
 The CoinGecko Connect source (`connect/coingecko-markets-source.json`) is also not part
@@ -146,8 +146,9 @@ the pipeline settles to its normal ~400 records/day.
 No service is reachable from the internet. Reach them over SSH:
 
 ```bash
-# Grafana, Prometheus, Kafka Connect
-ssh -L 3000:localhost:3000 -L 9090:localhost:9090 -L 8083:localhost:8083 deploy@<server>
+# Grafana, Prometheus, Kafka Connect, Alertmanager (open http://localhost:9093 once the
+# tunnel is up to silence a flapping alert mid-incident)
+ssh -L 3000:localhost:3000 -L 9090:localhost:9090 -L 8083:localhost:8083 -L 9093:localhost:9093 deploy@<server>
 
 # Kafka, for a local Conduktor
 ssh -L 9092:localhost:9092 -L 8081:localhost:8081 deploy@<server>
@@ -204,10 +205,10 @@ max_over_time((node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes)[30d:
 quantile_over_time(0.95, (1 - rate(node_cpu_seconds_total{mode="idle"}[5m]))[30d:])
 
 # JVM heap headroom per service — are the -Xmx caps too tight or too generous?
-max_over_time(jvm_memory_used_bytes{area="heap"}[30d]) by (app)
+max by (app) (max_over_time(jvm_memory_used_bytes{area="heap"}[30d]))
 
 # Disk growth rate
-predict_linear(node_filesystem_avail_bytes{mountpoint="/"}[7d], 86400 * 90)
+predict_linear(node_filesystem_avail_bytes{mountpoint="/",fstype!~"tmpfs|overlay"}[7d], 86400 * 90)
 ```
 
 If peak host memory stays under ~7 GB and p95 CPU under ~25%, an 8 GB box is viable

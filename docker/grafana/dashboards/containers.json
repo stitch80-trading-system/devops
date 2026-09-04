@@ -247,7 +247,7 @@
       "targets": [
         {
           "expr": "rate(container_network_receive_bytes_total{name!=\"\"}[5m])",
-          "legendFormat": "{{name}}"
+          "legendFormat": "{{name}} {{interface}}"
         }
       ],
       "title": "Container Network Receive Rate",
@@ -289,7 +289,7 @@
       "targets": [
         {
           "expr": "rate(container_network_transmit_bytes_total{name!=\"\"}[5m])",
-          "legendFormat": "{{name}}"
+          "legendFormat": "{{name}} {{interface}}"
         }
       ],
       "title": "Container Network Transmit Rate",

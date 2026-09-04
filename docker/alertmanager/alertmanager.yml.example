@@ -22,5 +22,11 @@ receivers:
     telegram_configs:
       - bot_token: 'REPLACE_WITH_ADMIN_BOT_TOKEN'
         chat_id: -1000000000000
-        parse_mode: HTML
+        # parse_mode '' (plain text), not HTML. Every annotation in alerts.yml today is
+        # HTML-safe, but Alertmanager does not escape annotation text before handing it to
+        # Telegram — a future rule whose summary/description contains a raw < or & would
+        # make Telegram's API reject the message with a 400, and the alert would simply
+        # never arrive, with no error surfaced anywhere in this stack. Plain text sidesteps
+        # that trap entirely; switch back to HTML only alongside escaping every annotation.
+        parse_mode: ''
         send_resolved: true

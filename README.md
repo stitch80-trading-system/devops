@@ -25,6 +25,13 @@ cd docker
 # Create .env from template and fill in your credentials
 cp .env.example .env
 
+# alertmanager.yml is git-ignored and full-stack.yaml bind-mounts it read-only, so it must
+# exist before `up -d` — otherwise Docker creates a directory at that path and Alertmanager
+# restart-loops, and the stray directory then blocks this cp too (see PRODUCTION.md for the
+# same trap in prod). bot_token / chat_id should be a separate, operator-only Telegram bot
+# and chat — never the one notification-service uses for trading signals.
+cp alertmanager/alertmanager.yml.example alertmanager/alertmanager.yml
+
 # Start the full stack
 docker compose -f full-stack.yaml up -d
 
@@ -43,6 +50,11 @@ docker compose -f full-stack.yaml up -d
 | Conduktor | 8088 | Kafka management UI |
 | Prometheus | 9090 | Metrics collection |
 | Grafana | 3000 | Dashboards (credentials in .env) |
+| Alertmanager | 9093 | Alert routing to Telegram (operator-only chat) |
+| node-exporter | 9100 (in-network only) | Host CPU/memory/disk/network metrics |
+| cAdvisor | 8080 (in-network only) | Per-container CPU/memory/network metrics |
+| kafka-exporter | 9308 (in-network only) | Kafka broker + consumer-group lag metrics |
+| postgres-exporter | 9187 (in-network only) | TimescaleDB connection/transaction metrics |
 
 ### Kafka Connect
 
@@ -78,7 +90,12 @@ docker/
 ├── init-scripts/
 │   └── 001-schema.sql                      # TimescaleDB enriched_klines schema
 ├── prometheus/
-│   └── prometheus.yml                      # Scrape targets for all applications
+│   ├── prometheus.yml                      # Scrape targets — dev (full-stack.yaml)
+│   ├── prometheus.prod.yml                 # Scrape targets — prod (prod.yaml)
+│   └── rules/
+│       └── alerts.yml                      # Alert rules (DiskSpaceLow, ServiceDown, ...)
+├── alertmanager/
+│   └── alertmanager.yml.example            # Alertmanager config template (committed to git)
 └── grafana/
     ├── dashboards/
     │   ├── binance-producer.json           # Producer metrics dashboard

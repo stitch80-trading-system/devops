@@ -328,7 +328,7 @@
       },
       "targets": [
         {
-          "expr": "rate(jvm_gc_pause_seconds_sum{job=\"binance-kafka-producer\"}[1m]) / rate(jvm_gc_pause_seconds_count{job=\"binance-kafka-producer\"}[1m])",
+          "expr": "rate(jvm_gc_pause_seconds_sum{job=\"binance-kafka-producer\"}[5m]) / rate(jvm_gc_pause_seconds_count{job=\"binance-kafka-producer\"}[5m])",
           "legendFormat": "Avg GC pause ({{action}} {{cause}})"
         }
       ],
@@ -682,7 +682,7 @@
       },
       "targets": [
         {
-          "expr": "rate(jvm_gc_pause_seconds_sum{job=\"hyperliquid-kafka-producer\"}[1m]) / rate(jvm_gc_pause_seconds_count{job=\"hyperliquid-kafka-producer\"}[1m])",
+          "expr": "rate(jvm_gc_pause_seconds_sum{job=\"hyperliquid-kafka-producer\"}[5m]) / rate(jvm_gc_pause_seconds_count{job=\"hyperliquid-kafka-producer\"}[5m])",
           "legendFormat": "Avg GC pause ({{action}} {{cause}})"
         }
       ],
@@ -1036,7 +1036,7 @@
       },
       "targets": [
         {
-          "expr": "rate(jvm_gc_pause_seconds_sum{job=\"notification-service\"}[1m]) / rate(jvm_gc_pause_seconds_count{job=\"notification-service\"}[1m])",
+          "expr": "rate(jvm_gc_pause_seconds_sum{job=\"notification-service\"}[5m]) / rate(jvm_gc_pause_seconds_count{job=\"notification-service\"}[5m])",
           "legendFormat": "Avg GC pause ({{action}} {{cause}})"
         }
       ],
@@ -1394,7 +1394,7 @@
       },
       "targets": [
         {
-          "expr": "rate(jvm_gc_pause_seconds_sum{job=\"trading-data-processing-core\"}[1m]) / rate(jvm_gc_pause_seconds_count{job=\"trading-data-processing-core\"}[1m])",
+          "expr": "rate(jvm_gc_pause_seconds_sum{job=\"trading-data-processing-core\"}[5m]) / rate(jvm_gc_pause_seconds_count{job=\"trading-data-processing-core\"}[5m])",
           "legendFormat": "Avg GC pause ({{action}} {{cause}})"
         }
       ],
