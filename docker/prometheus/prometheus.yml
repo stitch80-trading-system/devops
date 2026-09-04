@@ -1,6 +1,11 @@
 global:
   scrape_interval: 15s
   evaluation_interval: 15s
+  # Both stacks publish to Alertmanager off the same config template, so without this,
+  # a dev stack pointed at a real bot token would fire alerts indistinguishable from
+  # prod's (see external_labels: env: prod in prometheus.prod.yml).
+  external_labels:
+    env: dev
 
 # Alertmanager receives firing alerts; rule_files is where the alert conditions live.
 alerting:

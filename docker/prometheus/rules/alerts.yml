@@ -21,9 +21,12 @@ groups:
           summary: "{{ $labels.job }} is down"
           description: "Prometheus has had no successful scrape of {{ $labels.job }} ({{ $labels.instance }}) for 2m."
 
-      # The first clause guards against division by zero: cAdvisor reports
-      # container_spec_memory_limit_bytes = 0 for containers with no memory limit
-      # set, and the `and` would otherwise let a 0/0 NaN through as a false positive.
+      # The first clause guards against a false positive, not a crash: cAdvisor reports
+      # container_spec_memory_limit_bytes = 0 for containers with no memory limit set, and
+      # usage / 0 evaluates to +Inf, not NaN — the query never errors either way. Without
+      # the guard, any container with a positive working set and no limit would divide to
+      # +Inf, and +Inf > 0.90 is true, so it would fire on every unlimited container. (NaN
+      # was never the risk here: NaN > 0.90 is already false.)
       - alert: ContainerNearMemoryLimit
         expr: container_spec_memory_limit_bytes{name!=""} > 0
               and container_memory_working_set_bytes{name!=""}

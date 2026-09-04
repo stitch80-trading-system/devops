@@ -289,7 +289,13 @@ services:
     restart: unless-stopped
     logging: *default-logging
     command:
-      - "--kafka.server=kafka-1:9092"
+      # 9090, not 9092: 9092 is the EXTERNAL listener, and KAFKA_CFG_ADVERTISED_LISTENERS
+      # (above) advertises it as ${HOST_EXTERNAL:-localhost}:9092. A container dialing
+      # 9092 gets handed back "localhost:9092" and reconnects to its own loopback —
+      # connection refused forever, kafka_* metrics never appear, and KafkaConsumerLagGrowing
+      # silently never evaluates. 9090 is the in-network PLAINTEXT listener every other
+      # in-compose client uses (see schema-registry and kafka-connect above).
+      - "--kafka.server=kafka-1:9090"
     depends_on:
       - kafka-1
     deploy:

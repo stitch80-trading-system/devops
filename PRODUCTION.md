@@ -107,8 +107,14 @@ rsync -az --delete --exclude '.DS_Store' --exclude '.idea' \
 # 1. Infrastructure — on the server
 cd /opt/trading/devops/docker
 cp .env.prod.example .env.prod && chmod 600 .env.prod
+# alertmanager.yml is git-ignored and prod.yaml bind-mounts it read-only, so it must
+# exist before `up -d` — otherwise Docker creates a directory at that path and
+# Alertmanager restart-loops. bot_token / chat_id must be a separate, operator-only
+# Telegram bot and chat — never the one notification-service uses for trading signals.
+cp alertmanager/alertmanager.yml.example alertmanager/alertmanager.yml && chmod 600 alertmanager/alertmanager.yml
 docker run --rm bitnamilegacy/kafka:latest kafka-storage.sh random-uuid   # KAFKA_KRAFT_CLUSTER_ID
 $EDITOR .env.prod
+$EDITOR alertmanager/alertmanager.yml
 docker compose --env-file .env.prod -f prod.yaml up -d
 docker compose --env-file .env.prod -f prod.yaml ps
 
