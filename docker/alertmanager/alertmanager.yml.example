@@ -20,8 +20,8 @@ route:
 receivers:
   - name: telegram-admin
     telegram_configs:
-      - bot_token: 'REPLACE_WITH_ADMIN_BOT_TOKEN'
-        chat_id: -1000000000000
+      - bot_token: 'REPLACE_WITH_ADMIN_BOT_TOKEN'   # <- TELEGRAM_BOT_TOKEN_MONITORING in .env
+        chat_id: -1000000000000                     # <- TELEGRAM_MONITORING_CHAT_ID in .env
         # parse_mode '' (plain text), not HTML. Every annotation in alerts.yml today is
         # HTML-safe, but Alertmanager does not escape annotation text before handing it to
         # Telegram — a future rule whose summary/description contains a raw < or & would
