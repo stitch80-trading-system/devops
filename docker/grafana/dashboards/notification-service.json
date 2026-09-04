@@ -17,7 +17,7 @@
   "annotations": {
     "list": []
   },
-  "description": "Notification Service — signal delivery, Telegram, and JVM metrics",
+  "description": "Notification Service \u2014 signal delivery, Telegram, and JVM metrics",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -172,7 +172,7 @@
           "legendFormat": "p99"
         }
       ],
-      "title": "Delivery Latency (signal → Telegram)",
+      "title": "Delivery Latency (signal \u2192 Telegram)",
       "type": "timeseries"
     },
     {
@@ -520,12 +520,13 @@
       },
       "targets": [
         {
-          "expr": "rate(jvm_gc_pause_seconds_sum{job=\"notification-service\"}[1m]) / rate(jvm_gc_pause_seconds_count{job=\"notification-service\"}[1m])",
+          "expr": "rate(jvm_gc_pause_seconds_sum{job=\"notification-service\"}[5m]) / rate(jvm_gc_pause_seconds_count{job=\"notification-service\"}[5m])",
           "legendFormat": "Avg GC pause ({{action}} {{cause}})"
         }
       ],
-      "title": "GC Pause Duration (avg per minute)",
-      "type": "timeseries"
+      "title": "GC Pause Duration (avg)",
+      "type": "timeseries",
+      "description": "Average duration of a single GC pause, in seconds \u2014 total pause time divided by the number of pauses. The [5m] window is the lookback used to compute the rate, not the unit of the result. It must stay well above the scrape interval: at production's 30s scrape a [1m] window holds only two samples, so one missed scrape blanks the panel."
     },
     {
       "datasource": {

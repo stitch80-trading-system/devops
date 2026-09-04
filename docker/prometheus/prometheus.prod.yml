@@ -9,7 +9,9 @@
 #     same Alertmanager config template, so this label is what keeps a dev alert from
 #     looking indistinguishable from a real production one.
 #
-# Every job that exists in both files uses the same job_name, target port, and labels —
+# Every job that exists in both files uses the same job_name and target port, so a query
+# written against one stack runs unchanged on the other. The one label difference: the
+# `node` job here carries host="trading-prod", which dev's does not —
 # see prometheus.yml for the per-job reasoning (metrics paths, port history, etc.).
 
 global:
