@@ -217,6 +217,7 @@ services:
       - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus/prometheus.prod.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules:/etc/prometheus/rules:ro
       - prometheus-data:/prometheus
     # host.docker.internal is a Docker Desktop nicety; on a Linux server it has to be
     # mapped explicitly or every host-JVM scrape target fails to resolve.
@@ -255,6 +256,84 @@ services:
         limits:
           memory: 128M
 
+  # ── cAdvisor ──────────────────────────────────────────────────────────────
+  # Per-container CPU/memory/network — node-exporter sees the host as a whole, this
+  # is the breakdown by container. Needs direct access to cgroups and the Docker
+  # daemon's own state; that is cAdvisor's documented requirement, not a choice made
+  # here.
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:latest
+    container_name: cadvisor
+    restart: unless-stopped
+    logging: *default-logging
+    privileged: true
+    devices:
+      - /dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  # ── Kafka exporter ────────────────────────────────────────────────────────
+  # Broker + consumer-group metrics (lag, ISR, etc.) — the brokers don't expose
+  # Prometheus metrics themselves. One broker here, unlike full-stack.yaml's three.
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:latest
+    container_name: kafka-exporter
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      - "--kafka.server=kafka-1:9092"
+    depends_on:
+      - kafka-1
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+
+  # ── Postgres exporter ─────────────────────────────────────────────────────
+  # TimescaleDB connection/transaction/replication metrics. DATA_SOURCE_NAME is the
+  # exporter's own connection, separate from the Kafka Connect JDBC sink's.
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:latest
+    container_name: postgres-exporter
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      DATA_SOURCE_NAME: "postgresql://${TIMESCALEDB_USER}:${TIMESCALEDB_PASSWORD}@timescaledb:5432/${TIMESCALEDB_DB}?sslmode=disable"
+    depends_on:
+      - timescaledb
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+
+  # ── Alertmanager ──────────────────────────────────────────────────────────
+  # Routes firing alerts to Telegram. alertmanager.yml is bind-mounted directly rather
+  # than templated through the environment like the rest of this stack, because
+  # Alertmanager does no ${VAR} substitution — the bot token has to live in the file
+  # itself. See docker/alertmanager/alertmanager.yml.example.
+  alertmanager:
+    image: prom/alertmanager:latest
+    container_name: alertmanager
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "127.0.0.1:9093:9093"
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
   # ── Grafana ───────────────────────────────────────────────────────────────
   grafana:
     image: grafana/grafana:latest
@@ -288,3 +367,4 @@ volumes:
   prometheus-data:
   grafana-data:
   connect-plugins:
+  alertmanager-data:

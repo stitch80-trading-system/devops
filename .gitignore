@@ -19,6 +19,11 @@ docker/.env.prod
 !docker/.env.example
 !docker/.env.prod.example
 
+# Alertmanager — real bot token (Alertmanager does no ${VAR} substitution, so the
+# token has to live in the file itself; track the .example template only)
+docker/alertmanager/alertmanager.yml
+!docker/alertmanager/alertmanager.yml.example
+
 # Host service env — real credentials (track the .example only)
 prod/*.env
 !prod/*.env.example

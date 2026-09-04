@@ -1,0 +1,26 @@
+# Alertmanager config template.
+#   cp alertmanager.yml.example alertmanager.yml   # then fill in the real bot token
+#
+# alertmanager.yml is git-ignored — never commit the real token. Unlike the
+# docker-compose files, Alertmanager does no ${VAR} environment substitution, so
+# there is no way to keep the token out of this file: the file itself is the secret.
+#
+# bot_token / chat_id must point at a separate Telegram bot and chat from the ones
+# notification-service uses for trading signals — operators only. Routing operational
+# alerts through the signal path would mean a dead notification-service has no way to
+# report that it is dead.
+
+route:
+  receiver: telegram-admin
+  group_by: ['alertname']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+receivers:
+  - name: telegram-admin
+    telegram_configs:
+      - bot_token: 'REPLACE_WITH_ADMIN_BOT_TOKEN'
+        chat_id: -1000000000000
+        parse_mode: HTML
+        send_resolved: true

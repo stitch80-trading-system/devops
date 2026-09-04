@@ -172,12 +172,16 @@ Ceilings, not expected usage. Steady state should sit well under each.
 | schema-registry (`-Xmx384m`) | 768 M |
 | grafana | 512 M |
 | node-exporter | 128 M |
-| **containers** | **≈ 7.6 GB** |
+| cadvisor | 256 M |
+| kafka-exporter | 128 M |
+| postgres-exporter | 64 M |
+| alertmanager | 256 M |
+| **containers** | **≈ 8.3 GB** |
 | Signal Engine (`-Xmx768m` + RocksDB, 3 tasks) | ~1.2 G |
 | 2 producers + notifier (`-Xmx256m` each) | ~1.4 G |
 | **host JVMs** | **≈ 2.6 GB** |
 | OS + Docker daemon | ~1 GB |
-| **total ceiling** | **≈ 11.2 GB of 15 GiB** |
+| **total ceiling** | **≈ 11.9 GB of 15 GiB** |
 
 Disabling the backtest branch drops the engine from 4 stream tasks to 3, which is one
 fewer RocksDB instance (50 MB block cache + write buffers) off-heap.
