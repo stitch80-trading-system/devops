@@ -233,7 +233,7 @@ services:
       - --web.enable-lifecycle
       # See full-stack.yaml. localhost is correct here too: the port is bound to loopback
       # and reached through the SSH tunnel documented in PRODUCTION.md.
-      - --web.external-url=http://localhost:9090
+      - --web.external-url=${PROMETHEUS_EXTERNAL_URL:-http://localhost:9090}
     deploy:
       resources:
         limits:
@@ -341,7 +341,7 @@ services:
       - --config.file=/etc/alertmanager/alertmanager.yml
       # Same reason as Prometheus: the silence links Alertmanager puts in
       # notifications are built from this.
-      - --web.external-url=http://localhost:9093
+      - --web.external-url=${ALERTMANAGER_EXTERNAL_URL:-http://localhost:9093}
     volumes:
       - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - ./alertmanager/templates:/etc/alertmanager/templates:ro

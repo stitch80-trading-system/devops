@@ -308,7 +308,7 @@ services:
       # Without this, Prometheus builds the Source: link in every alert from its own
       # container hostname (e.g. http://5abf555cad51:9090/...), which resolves nowhere
       # from a browser — so the one link in the alert is dead exactly when it is needed.
-      - --web.external-url=http://localhost:9090
+      - --web.external-url=${PROMETHEUS_EXTERNAL_URL:-http://localhost:9090}
 
   # ── Alertmanager ──
   alertmanager:
@@ -321,7 +321,7 @@ services:
       - --config.file=/etc/alertmanager/alertmanager.yml
       # Same reason as Prometheus: the silence links Alertmanager puts in
       # notifications are built from this.
-      - --web.external-url=http://localhost:9093
+      - --web.external-url=${ALERTMANAGER_EXTERNAL_URL:-http://localhost:9093}
     volumes:
       - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - ./alertmanager/templates:/etc/alertmanager/templates:ro
