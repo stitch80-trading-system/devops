@@ -1,0 +1,290 @@
+name: trading-prod
+
+# Production stack — single-node Kafka, no Conduktor, no backtest replay.
+#
+# Differences from full-stack.yaml (which stays the dev/research stack):
+#   • 1 Kafka broker instead of 3      — every data topic is RF=1 anyway
+#   • no Conduktor / Cortex / cdk-pg   — connect a local Conduktor over an SSH tunnel
+#   • explicit heap + container limits on everything
+#   • all ports bound to 127.0.0.1     — nothing is internet-facing; reach it via SSH
+#   • node-exporter added              — host CPU/RAM/disk, so the hardware can be re-audited
+#   • no backtest sink connector       — register-sink-prod.sh registers the live sink only
+#
+# Usage:
+#   cp .env.prod.example .env.prod   # then fill in your values
+#   docker compose --env-file .env.prod -f prod.yaml up -d
+#   ./connect/register-sink-prod.sh
+#
+# See ../PRODUCTION.md for the full deploy runbook.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+
+  # ── Kafka (single-node KRaft) ─────────────────────────────────────────────
+  kafka-1:
+    image: bitnamilegacy/kafka:latest
+    container_name: kafka-1
+    hostname: kafka-1
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      # Loopback only. Host JVMs reach it at localhost:9092; your laptop reaches it
+      # through `ssh -L 9092:localhost:9092`. Never publish 0.0.0.0 — this is PLAINTEXT
+      # with no authentication.
+      - "127.0.0.1:9092:9092"
+    volumes:
+      - kafka-1-data:/bitnami/kafka
+    environment:
+      KAFKA_KRAFT_CLUSTER_ID: ${KAFKA_KRAFT_CLUSTER_ID:?set in .env.prod}
+      KAFKA_CFG_NODE_ID: "1"
+      KAFKA_CFG_PROCESS_ROLES: controller,broker
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9091
+      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CFG_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CFG_LISTENERS: PLAINTEXT://:9090,CONTROLLER://:9091,EXTERNAL://:9092
+      # HOST_EXTERNAL must be what the *client* dialled. With loopback binding plus an
+      # SSH tunnel, that is "localhost" for both the host JVMs and your laptop — which is
+      # why the tunnel has to be 9092→9092 and not some other local port.
+      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://kafka-1:9090,EXTERNAL://${HOST_EXTERNAL:-localhost}:9092
+
+      # ── Single-broker requirements ──
+      # These four default to 3 / 2 and would make topic creation fail on one broker.
+      # __transaction_state is the critical one: the Signal Engine runs
+      # processing-guarantee = exactly_once_v2, so without it Kafka Streams never starts.
+      KAFKA_CFG_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_CFG_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_CFG_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_CFG_DEFAULT_REPLICATION_FACTOR: "1"
+      KAFKA_CFG_MIN_INSYNC_REPLICAS: "1"
+      # Single consumer per group, no point waiting for stragglers to join.
+      KAFKA_CFG_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+
+      # Every component creates its topics explicitly with its own retention, so this is
+      # only a fallback for anything that slips through. (full-stack.yaml sets
+      # LOG_DELETE_RETENTION_MS, which is the tombstone retention for *compacted* topics,
+      # not the general one — log.retention.ms is the setting that was intended.)
+      KAFKA_CFG_LOG_RETENTION_MS: "2592000000"   # 30 days
+      KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # Guards against a producer with a fast clock; harmless without historical replay.
+      KAFKA_CFG_LOG_MESSAGE_TIMESTAMP_AFTER_MAX_MS: "9223372036854775807"
+
+      KAFKA_HEAP_OPTS: "-Xmx1g -Xms1g"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9090'"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+    deploy:
+      resources:
+        limits:
+          memory: 1750M
+
+  # ── Schema Registry ───────────────────────────────────────────────────────
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.6.0
+    container_name: schema-registry
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "127.0.0.1:8081:8081"
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka-1:9090
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      # _schemas defaults to RF=3 and would fail to create on a single broker.
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR: "1"
+      SCHEMA_REGISTRY_HEAP_OPTS: "-Xmx384m -Xms384m"
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+
+  # ── TimescaleDB ───────────────────────────────────────────────────────────
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: timescaledb
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_USER: ${TIMESCALEDB_USER:?set in .env.prod}
+      POSTGRES_PASSWORD: ${TIMESCALEDB_PASSWORD:?set in .env.prod}
+      POSTGRES_DB: ${TIMESCALEDB_DB:?set in .env.prod}
+      TIMESCALEDB_TELEMETRY: "off"
+    volumes:
+      - timescaledb-data:/var/lib/postgresql/data
+      # Same schema as dev. enriched_klines_backtest is created but stays empty on prod —
+      # keeping the schemas identical is worth more than the few KB it costs.
+      - ./init-scripts:/docker-entrypoint-initdb.d
+    command:
+      - postgres
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - effective_cache_size=2GB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - work_mem=16MB
+      - -c
+      - max_connections=50
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${TIMESCALEDB_USER} -d ${TIMESCALEDB_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+
+  # ── Kafka Connect (JDBC Sink) ─────────────────────────────────────────────
+  kafka-connect:
+    image: confluentinc/cp-kafka-connect:7.6.0
+    container_name: kafka-connect
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "127.0.0.1:8083:8083"
+    volumes:
+      # Persist the downloaded connector so restarts don't need Confluent Hub.
+      - connect-plugins:/usr/share/confluent-hub-components
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: kafka-1:9090
+      CONNECT_REST_PORT: 8083
+      CONNECT_REST_ADVERTISED_HOST_NAME: kafka-connect
+
+      CONNECT_GROUP_ID: "trading-connect"
+      CONNECT_CONFIG_STORAGE_TOPIC: "_connect-configs"
+      CONNECT_OFFSET_STORAGE_TOPIC: "_connect-offsets"
+      CONNECT_STATUS_STORAGE_TOPIC: "_connect-status"
+      # Must be 1 on a single broker.
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: "1"
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: "1"
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: "1"
+
+      CONNECT_KEY_CONVERTER: "org.apache.kafka.connect.storage.StringConverter"
+      CONNECT_VALUE_CONVERTER: "io.confluent.connect.avro.AvroConverter"
+      CONNECT_VALUE_CONVERTER_SCHEMA_REGISTRY_URL: http://schema-registry:8081
+
+      CONNECT_PLUGIN_PATH: "/usr/share/java,/usr/share/confluent-hub-components"
+      KAFKA_HEAP_OPTS: "-Xmx768m -Xms768m"
+    command:
+      - bash
+      - -c
+      - |
+        if [ ! -d /usr/share/confluent-hub-components/confluentinc-kafka-connect-jdbc ]; then
+          echo "Installing JDBC Sink connector..."
+          confluent-hub install --no-prompt confluentinc/kafka-connect-jdbc:10.7.6
+        else
+          echo "JDBC Sink connector already present, skipping install."
+        fi
+        echo "Starting Kafka Connect..."
+        /etc/confluent/docker/run
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8083/connectors || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+
+  # ── Prometheus ────────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus/prometheus.prod.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    # host.docker.internal is a Docker Desktop nicety; on a Linux server it has to be
+    # mapped explicitly or every host-JVM scrape target fails to resolve.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # 30 days so there is a real window of history to re-audit the hardware against.
+      # At 30s scrape this costs less disk than the dev stack's 7 days at 5s.
+      - --storage.tsdb.retention.time=30d
+      - --storage.tsdb.retention.size=4GB
+      - --web.enable-lifecycle
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  # ── node-exporter ─────────────────────────────────────────────────────────
+  # Host CPU, memory, disk and network. Prometheus otherwise only sees JVM internals,
+  # which is not enough to decide whether the box is the right size. Drop this service
+  # if you would rather not run it.
+  node-exporter:
+    image: prom/node-exporter:latest
+    container_name: node-exporter
+    restart: unless-stopped
+    logging: *default-logging
+    pid: host
+    volumes:
+      - /:/host:ro,rslave
+    command:
+      - --path.rootfs=/host
+      - --collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+
+  # ── Grafana ───────────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+      - timescaledb
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set in .env.prod}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      TIMESCALEDB_DB: ${TIMESCALEDB_DB}
+      TIMESCALEDB_USER: ${TIMESCALEDB_USER}
+      TIMESCALEDB_PASSWORD: ${TIMESCALEDB_PASSWORD}
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+volumes:
+  kafka-1-data:
+  timescaledb-data:
+  prometheus-data:
+  grafana-data:
+  connect-plugins:

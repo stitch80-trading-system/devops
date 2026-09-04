@@ -1,0 +1,47 @@
+# systemd template for a host JVM service.
+#
+# This one is the Signal Engine; copy it three more times for
+# binance-kafka-producer, hyperliquid-kafka-producer and notification-service,
+# changing Description, ExecStart and WorkingDirectory.
+#
+#   ./gradlew installDist                       # builds build/install/<name>/bin/<name>
+#   sudo cp trading-signal-engine.service.example \
+#           /etc/systemd/system/trading-signal-engine.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now trading-signal-engine
+#
+# Heap is already baked into the start script by applicationDefaultJvmArgs
+# (-Xmx768m here). To change it without rebuilding, set JAVA_OPTS below — the
+# generated script appends it after the defaults, so the later -Xmx wins.
+
+[Unit]
+Description=Trading Signal Engine (Kafka Streams)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=deploy
+Group=deploy
+WorkingDirectory=/opt/trading/trading-data-processing-core
+EnvironmentFile=/etc/trading/host-services.env
+Environment=JAVA_HOME=/usr/lib/jvm/java-21-amazon-corretto
+ExecStart=/opt/trading/trading-data-processing-core/bin/trading-data-processing-core
+
+Restart=on-failure
+RestartSec=10s
+
+# The broker is loopback-only, so a failed restart loop must not spin forever.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# Hard ceiling as a backstop to -Xmx. Heap 768m + RocksDB (3 tasks) + metaspace
+# and thread stacks lands near 1.2 GB; 1.5G leaves margin without hiding a leak.
+MemoryMax=1500M
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=signal-engine
+
+[Install]
+WantedBy=multi-user.target

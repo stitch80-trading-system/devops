@@ -1,0 +1,87 @@
+name: conduktor-local
+
+# Local Conduktor Console pointed at the hz1 production Kafka.
+#
+# Requires the SSH tunnel to be up first — ./tunnel-start.sh, from the
+# TradingSystem root (the scripts live there, not in this repo).
+#
+#   docker compose -f docker/conduktor-local.yaml up -d          (from devops/)
+#   open http://localhost:8088
+#   docker compose -f docker/conduktor-local.yaml down
+#
+# ── Why this isn't a one-line `docker run` ───────────────────────────────────
+# The hz1 broker advertises its EXTERNAL listener as "localhost:9092". A Conduktor
+# container told to bootstrap from host.docker.internal:9092 connects fine, then
+# receives "localhost:9092" in the metadata response and dials its OWN localhost —
+# where no broker exists. It fails after the first hop, which looks like a hang.
+#
+# The fix: a tiny socat container relays localhost:9092 to the Mac's tunnel, and
+# Conduktor joins that container's network namespace. Inside the shared namespace
+# "localhost:9092" genuinely is the tunnel, so the advertised address resolves.
+# No SSH key is mounted — this reuses the tunnel already running on the host.
+
+services:
+
+  # Owns the network namespace the other two join. Relays the three ports
+  # Conduktor needs from the host-side SSH tunnel: kafka, schema registry, connect.
+  netns:
+    image: alpine:3.20
+    container_name: cdk-netns
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      # Published here, not on conduktor — services sharing a namespace cannot
+      # declare their own port mappings.
+      - "127.0.0.1:8088:8080"
+    command:
+      - sh
+      - -c
+      - |
+        apk add --no-cache socat >/dev/null
+        socat TCP-LISTEN:9092,fork,reuseaddr TCP:host.docker.internal:9092 &
+        socat TCP-LISTEN:8081,fork,reuseaddr TCP:host.docker.internal:8081 &
+        socat TCP-LISTEN:8083,fork,reuseaddr TCP:host.docker.internal:8083 &
+        wait
+
+  cdk-postgres:
+    image: postgres:16
+    container_name: cdk-postgres-local
+    restart: unless-stopped
+    network_mode: "service:netns"
+    environment:
+      POSTGRES_DB: conduktor
+      POSTGRES_USER: conduktor
+      POSTGRES_PASSWORD: conduktor-local
+    volumes:
+      - cdk-pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U conduktor -d conduktor"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  conduktor:
+    image: conduktor/conduktor-console
+    container_name: conduktor-local
+    restart: unless-stopped
+    network_mode: "service:netns"
+    depends_on:
+      cdk-postgres:
+        condition: service_healthy
+    environment:
+      CDK_DATABASE_URL: postgresql://conduktor:conduktor-local@localhost:5432/conduktor
+      CDK_LISTENING_PORT: "8080"
+      # Pre-registers the cluster. Env-var naming varies between Console versions —
+      # if the cluster does not appear, add it in the UI instead with bootstrap
+      # localhost:9092 and schema registry http://localhost:8081.
+      CDK_CLUSTERS_0_ID: hz1-prod
+      CDK_CLUSTERS_0_NAME: hz1 production
+      CDK_CLUSTERS_0_BOOTSTRAPSERVERS: localhost:9092
+      CDK_CLUSTERS_0_SCHEMAREGISTRY_URL: http://localhost:8081
+      CDK_CLUSTERS_0_KAFKACONNECTS_0_ID: hz1-connect
+      CDK_CLUSTERS_0_KAFKACONNECTS_0_NAME: hz1 connect
+      CDK_CLUSTERS_0_KAFKACONNECTS_0_URL: http://localhost:8083
+
+volumes:
+  cdk-pg-data:

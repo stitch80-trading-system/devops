@@ -49,6 +49,9 @@ curl -X POST "http://${CONNECT_HOST}/connectors" \
       "coingecko.markets.per.page": "250",
       "coingecko.rate.limit.calls.per.minute": "25",
 
+      "topic.creation.default.partitions": "3",
+      "topic.creation.default.replication.factor": "'"${KAFKA_REPLICATION_FACTOR:-3}"'",
+
       "key.converter": "org.apache.kafka.connect.storage.StringConverter",
       "value.converter": "io.confluent.connect.avro.AvroConverter",
       "value.converter.schema.registry.url": "'"${SCHEMA_REGISTRY_URL_INTERNAL}"'"

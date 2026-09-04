@@ -21,6 +21,12 @@ x-kafka-common-env: &kafka-common-env
   # more than 1 hour in the future. For historical data reprocessing, records carry
   # candle close times from years ago; set to Long.MAX_VALUE to allow any timestamp.
   KAFKA_CFG_LOG_MESSAGE_TIMESTAMP_AFTER_MAX_MS: "9223372036854775807"
+  # Broker-auto-created topics default to 1 partition, which silently breaks the
+  # co-partitioning the processing-core HTF veto depends on (all kline topics of a
+  # symbol must have equal partition counts). Every component creates its topics
+  # explicitly: producers/loaders on startup, processing-core via TopicManager,
+  # Kafka Connect sources via topic.creation.* in the connector config.
+  KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "false"
   HOST_EXTERNAL: ${HOST_EXTERNAL:-host.docker.internal}
 
 x-kafka-common: &kafka-common

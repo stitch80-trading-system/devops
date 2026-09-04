@@ -6,7 +6,16 @@ Centralized infrastructure configurations for the trading data platform ecosyste
 - **trading-data-processing-core** — Kafka Streams enrichment pipeline
 - **binance-historical-data-loader** — backfill historical klines via REST API
 
-## Docker
+## Which stack?
+
+| | file | use |
+|---|---|---|
+| **Dev / research** | `docker/full-stack.yaml` | Local work: 3-node Kafka, Conduktor, backtest replay, historical loaders |
+| **Production** | `docker/prod.yaml` | Single-node Kafka, no Conduktor, no replay, capped heaps, loopback-only ports |
+
+Production deployment is documented separately in **[PRODUCTION.md](PRODUCTION.md)**.
+
+## Docker (dev stack)
 
 ### Quick Start
 

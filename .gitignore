@@ -13,9 +13,15 @@ Thumbs.db
 # Docker volumes (if mounted locally)
 docker/volumes/
 
-# Environment — real credentials (track .env.example only)
+# Environment — real credentials (track the .example templates only)
 docker/.env
+docker/.env.prod
 !docker/.env.example
+!docker/.env.prod.example
+
+# Host service env — real credentials (track the .example only)
+prod/*.env
+!prod/*.env.example
 
 # Terraform
 *.tfstate

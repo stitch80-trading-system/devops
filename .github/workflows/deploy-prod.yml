@@ -1,0 +1,157 @@
+name: Deploy prod stack to hz1
+
+# validate runs on every push and PR. deploy is manual only — a bad compose edit
+# must never restart the broker unattended.
+on:
+  push:
+    branches: [develop, main]
+    paths:
+      - 'docker/**'
+      - 'prod/**'
+      - '.github/workflows/deploy-prod.yml'
+  pull_request:
+    paths:
+      - 'docker/**'
+      - 'prod/**'
+  workflow_dispatch:
+    inputs:
+      recreate:
+        description: 'Force-recreate containers even if config is unchanged'
+        type: boolean
+        default: false
+
+concurrency:
+  # Never let two deploys touch the box at once.
+  group: deploy-hz1
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  REMOTE_DIR: /opt/trading/devops
+
+jobs:
+
+  validate:
+    name: Validate compose + scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # prod.yaml uses ${VAR:?} guards, so `config` fails closed without values.
+      # These dummies only prove the file interpolates and parses — the real
+      # values live in .env.prod on the server and never enter CI.
+      - name: docker compose config
+        env:
+          KAFKA_KRAFT_CLUSTER_ID: ci-validation-only
+          HOST_EXTERNAL: localhost
+          TIMESCALEDB_USER: ci
+          TIMESCALEDB_PASSWORD: ci
+          TIMESCALEDB_DB: ci
+          GRAFANA_ADMIN_PASSWORD: ci
+        run: docker compose -f docker/prod.yaml config -q
+
+      - name: Assert prod invariants
+        run: |
+          set -euo pipefail
+          fail=0
+          # Every published port must be loopback-bound — nothing internet-facing.
+          if grep -nE '^\s*-\s*"[0-9]+:[0-9]+"' docker/prod.yaml; then
+            echo "::error::found a port published on all interfaces in prod.yaml"; fail=1
+          fi
+          # The single-broker settings that stop Kafka Streams if they regress.
+          for k in KAFKA_CFG_TRANSACTION_STATE_LOG_REPLICATION_FACTOR \
+                   KAFKA_CFG_OFFSETS_TOPIC_REPLICATION_FACTOR \
+                   KAFKA_CFG_TRANSACTION_STATE_LOG_MIN_ISR; do
+            grep -q "$k: \"1\"" docker/prod.yaml || { echo "::error::$k is not 1"; fail=1; }
+          done
+          exit $fail
+
+      - name: Shellcheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck docker/connect/register-sink-prod.sh
+
+  deploy:
+    name: Deploy to hz1
+    needs: validate
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # All ${{ }} values go through env: rather than straight into the shell —
+      # interpolating directly builds the script text and is the standard
+      # workflow-injection footgun.
+      - name: Load SSH key and pin host key
+        env:
+          SSH_KEY: ${{ secrets.HZ1_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.HZ1_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      # --exclude protects the server-side .env.prod from --delete: secrets stay
+      # on the box and CI never reads or writes them.
+      - name: Sync stack files
+        env:
+          HZ1_HOST: ${{ secrets.HZ1_HOST }}
+        run: |
+          set -euo pipefail
+          SSH="ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -i $HOME/.ssh/id_ed25519"
+          $SSH "deploy@$HZ1_HOST" "mkdir -p $REMOTE_DIR"
+          rsync -az --delete -e "$SSH" \
+            --exclude '.env' --exclude '.env.prod' --exclude '.DS_Store' --exclude '.idea' \
+            docker/ "deploy@$HZ1_HOST:$REMOTE_DIR/docker/"
+          rsync -az --delete -e "$SSH" \
+            --exclude '.DS_Store' --exclude '.idea' \
+            prod/ "deploy@$HZ1_HOST:$REMOTE_DIR/prod/"
+
+      - name: docker compose up
+        env:
+          HZ1_HOST: ${{ secrets.HZ1_HOST }}
+          RECREATE: ${{ inputs.recreate }}
+        run: |
+          set -euo pipefail
+          EXTRA=""
+          [ "$RECREATE" = "true" ] && EXTRA="--force-recreate"
+          ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -i "$HOME/.ssh/id_ed25519" \
+            "deploy@$HZ1_HOST" \
+            "cd $REMOTE_DIR/docker && \
+             docker compose --env-file .env.prod -f prod.yaml up -d --remove-orphans $EXTRA"
+
+      - name: Verify
+        env:
+          HZ1_HOST: ${{ secrets.HZ1_HOST }}
+        run: |
+          set -euo pipefail
+          ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -i "$HOME/.ssh/id_ed25519" \
+            "deploy@$HZ1_HOST" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/trading/devops/docker
+
+          echo "── containers ──"
+          docker compose --env-file .env.prod -f prod.yaml ps --format "table {{.Name}}\t{{.Status}}"
+
+          # Any container that declares a healthcheck must actually be healthy.
+          bad=$(docker compose --env-file .env.prod -f prod.yaml ps --format '{{.Name}} {{.Status}}' \
+                | grep -E 'unhealthy|Exited|Restarting' || true)
+          if [ -n "$bad" ]; then echo "::error::unhealthy containers:"; echo "$bad"; exit 1; fi
+
+          echo "── connector ──"
+          state=$(curl -s --max-time 20 localhost:8083/connectors/enriched-klines-sink/status \
+                  | grep -o '"state":"[A-Z]*"' | head -1 | cut -d'"' -f4 || true)
+          echo "enriched-klines-sink: ${state:-UNKNOWN}"
+          [ "$state" = "RUNNING" ] || { echo "::error::sink connector is not RUNNING"; exit 1; }
+
+          echo "── memory headroom ──"
+          free -h | awk 'NR<=2'
+          REMOTE
+
+      - name: Scrub key
+        if: always()
+        run: rm -f ~/.ssh/id_ed25519
