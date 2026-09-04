@@ -1,6 +1,8 @@
 groups:
   - name: monitoring
     rules:
+      # Verified live 2026-09-04: silent on Docker Desktop for Mac, where node-exporter sees
+      # the LinuxKit VM and reports no "/" mountpoint. Correct for the Linux prod host.
       - alert: DiskSpaceLow
         expr: node_filesystem_avail_bytes{mountpoint="/",fstype!~"tmpfs|overlay"}
               / node_filesystem_size_bytes{mountpoint="/",fstype!~"tmpfs|overlay"} < 0.15
@@ -27,6 +29,10 @@ groups:
       # the guard, any container with a positive working set and no limit would divide to
       # +Inf, and +Inf > 0.90 is true, so it would fire on every unlimited container. (NaN
       # was never the risk here: NaN > 0.90 is already false.)
+      # Verified live 2026-09-04: cannot fire on Docker Desktop for Mac. cAdvisor cannot reach
+      # the Docker socket there, so it emits no `name` label and this selector matches nothing.
+      # full-stack.yaml also sets no memory limits, so the > 0 guard would filter everything
+      # anyway. Only meaningfully exercisable against prod.yaml on Linux.
       - alert: ContainerNearMemoryLimit
         expr: container_spec_memory_limit_bytes{name!=""} > 0
               and container_memory_working_set_bytes{name!=""}

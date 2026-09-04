@@ -191,7 +191,8 @@
         }
       ],
       "title": "Root Filesystem Free Bytes",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty on Docker Desktop for Mac: node-exporter sees the LinuxKit VM's filesystems, which have no \"/\" mountpoint \u2014 the data disk appears as /var/lib on /dev/vda1. The \"/\" selector is correct for the Linux production host and matches the DiskSpaceLow rule; do not change it to chase the dev artifact."
     },
     {
       "datasource": {
@@ -257,14 +258,15 @@
         }
       ],
       "title": "Root Filesystem Percent Free",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty on Docker Desktop for Mac: node-exporter sees the LinuxKit VM's filesystems, which have no \"/\" mountpoint \u2014 the data disk appears as /var/lib on /dev/vda1. The \"/\" selector is correct for the Linux production host and matches the DiskSpaceLow rule; do not change it to chase the dev artifact."
     },
     {
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Plots the derivative of free space, not used space \u2014 a filling disk shows a negative number here.",
+      "description": "Plots the derivative of free space, not used space \u2014 a filling disk shows a negative number here.\n  Empty on Docker Desktop for Mac: node-exporter sees the LinuxKit VM's filesystems, which have no \"/\" mountpoint \u2014 the data disk appears as /var/lib on /dev/vda1. The \"/\" selector is correct for the Linux production host and matches the DiskSpaceLow rule; do not change it to chase the dev artifact.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -625,7 +627,8 @@
         }
       ],
       "title": "Disk Free % Now",
-      "type": "stat"
+      "type": "stat",
+      "description": "Empty on Docker Desktop for Mac: node-exporter sees the LinuxKit VM's filesystems, which have no \"/\" mountpoint \u2014 the data disk appears as /var/lib on /dev/vda1. The \"/\" selector is correct for the Linux production host and matches the DiskSpaceLow rule; do not change it to chase the dev artifact."
     },
     {
       "datasource": {

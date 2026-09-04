@@ -224,7 +224,13 @@ services:
     restart: unless-stopped
     pid: host
     volumes:
-      - /:/host:ro,rslave
+      # No `rslave` here, unlike prod.yaml. Docker Desktop for Mac cannot satisfy it —
+      # the host root is neither a shared nor a slave mount, and the container refuses to
+      # start with "path / is mounted on / but it is not a shared or slave mount". Plain
+      # `ro` works on both macOS and Linux; the only thing given up is visibility of
+      # filesystems mounted after the container starts, which a dev box does not need.
+      # prod.yaml keeps rslave because it runs on Linux, where it is both valid and correct.
+      - /:/host:ro
     command:
       - --path.rootfs=/host
       - --collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)

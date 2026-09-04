@@ -63,6 +63,19 @@ The JDBC Sink connector can be registered via:
 - **Shell:** `./connect/register-sink.sh` — reads credentials from `.env` automatically
 - **Postman:** Import `connect/enriched-klines-sink.json` and POST to `http://localhost:8083/connectors`. Set `TIMESCALEDB_USER`, `TIMESCALEDB_PASSWORD`, `TIMESCALEDB_DB` in your Postman environment.
 
+### Known limitations on Docker Desktop for Mac
+
+Verified by running the stack on 2026-09-04. Neither is a configuration defect — both are
+Docker Desktop artifacts, and both are expected to work on the Linux production host.
+
+| Affected | Why |
+|---|---|
+| **Monitoring — Containers** (all panels) and the `ContainerNearMemoryLimit` alert | cAdvisor resolves container names through the Docker socket. Inside the VM `/var/run/docker.sock` is a symlink to a macOS host path that does not exist there, so cAdvisor emits only raw cgroup `id` labels and every `{name!=""}` selector matches nothing. Mounting the socket explicitly does not help — it is the symlink target that is missing. |
+| Disk panels on **Monitoring — Host** and the `DiskSpaceLow` alert | node-exporter sees the LinuxKit VM's filesystems, which have no `/` mountpoint; the data disk appears as `/var/lib` on `/dev/vda1`. The `/` selector is correct for the Linux production host and deliberately matches the alert rule. |
+
+Everything else — host CPU, memory and network, Postgres health, Kafka lag, the application
+dashboards, alert-rule loading and Alertmanager delivery — works in both stacks.
+
 ### Grafana Dashboards
 
 Grafana is monitoring-only — infrastructure and application health, nothing else. Candle,
