@@ -47,7 +47,7 @@
           "color": {
             "mode": "palette-classic"
           },
-          "unit": "short"
+          "unit": "percentunit"
         },
         "overrides": []
       },
@@ -312,7 +312,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Usage % is blank for containers with no memory limit set — same guard as the ContainerNearMemoryLimit alert.",
+      "description": "Usage % is blank for containers with no memory limit set — same guard as the ContainerNearMemoryLimit alert. A Limit of 0 B means cAdvisor reports no limit configured for that container, not a limit of zero bytes.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -401,19 +401,19 @@
       },
       "targets": [
         {
-          "expr": "container_memory_working_set_bytes{name!=\"\"}",
+          "expr": "sum by (name) (container_memory_working_set_bytes{name!=\"\"})",
           "format": "table",
           "instant": true,
           "refId": "A"
         },
         {
-          "expr": "container_spec_memory_limit_bytes{name!=\"\"}",
+          "expr": "sum by (name) (container_spec_memory_limit_bytes{name!=\"\"})",
           "format": "table",
           "instant": true,
           "refId": "B"
         },
         {
-          "expr": "(container_memory_working_set_bytes{name!=\"\"} / container_spec_memory_limit_bytes{name!=\"\"}) and (container_spec_memory_limit_bytes{name!=\"\"} > 0)",
+          "expr": "sum by (name) ((container_memory_working_set_bytes{name!=\"\"} / container_spec_memory_limit_bytes{name!=\"\"}) and (container_spec_memory_limit_bytes{name!=\"\"} > 0))",
           "format": "table",
           "instant": true,
           "refId": "C"

@@ -53,12 +53,17 @@ The JDBC Sink connector can be registered via:
 
 ### Grafana Dashboards
 
+Grafana is monitoring-only — infrastructure and application health, nothing else. Candle,
+indicator, and signal charts live in a separate frontend application, not in Grafana.
+
 Pre-provisioned dashboards (auto-loaded on startup):
 
 - **Binance Kafka Producer** — application metrics, JVM, WebSocket stats
-- **Trading Candles & Indicators** — OHLCV candlestick chart, EMA 20/50, RSI, Stochastic, Awesome Oscillator, signals & divergences
-
-Template variables `$symbol` and `$interval` let you switch between trading pairs and timeframes.
+- **Notification Service** — signal delivery, Telegram API, JVM
+- **Monitoring — Host** — node-exporter: CPU, memory, disk, network, load
+- **Monitoring — Containers** — cAdvisor: per-container CPU, memory, network, limits
+- **Monitoring — Applications** — per-service up/down, JVM heap & GC, error counters
+- **Monitoring — Pipeline** — Kafka consumer lag, candle/signal throughput, Postgres health
 
 ### Directory Structure
 
@@ -77,13 +82,16 @@ docker/
 └── grafana/
     ├── dashboards/
     │   ├── binance-producer.json           # Producer metrics dashboard
-    │   └── trading-candles-indicators.json # Candles + indicators dashboard
+    │   ├── notification-service.json       # Notification service dashboard
+    │   ├── host.json                       # Monitoring — Host (node-exporter)
+    │   ├── containers.json                 # Monitoring — Containers (cAdvisor)
+    │   ├── applications.json               # Monitoring — Applications (per-service JVM/health)
+    │   └── pipeline.json                   # Monitoring — Pipeline (Kafka/Postgres)
     └── provisioning/
         ├── dashboards/
         │   └── dashboard.yaml              # Auto-load dashboards
         └── datasources/
-            ├── prometheus.yaml             # Prometheus datasource
-            └── timescaledb.yaml            # TimescaleDB datasource
+            └── prometheus.yaml             # Prometheus datasource
 ```
 
 ## Kubernetes

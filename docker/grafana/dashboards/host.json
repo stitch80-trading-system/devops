@@ -186,7 +186,7 @@
       },
       "targets": [
         {
-          "expr": "node_filesystem_avail_bytes{mountpoint=\"/\"}",
+          "expr": "node_filesystem_avail_bytes{mountpoint=\"/\",fstype!~\"tmpfs|overlay\"}",
           "legendFormat": "Free ({{instance}})"
         }
       ],
@@ -252,7 +252,7 @@
       },
       "targets": [
         {
-          "expr": "node_filesystem_avail_bytes{mountpoint=\"/\"} / node_filesystem_size_bytes{mountpoint=\"/\"}",
+          "expr": "node_filesystem_avail_bytes{mountpoint=\"/\",fstype!~\"tmpfs|overlay\"} / node_filesystem_size_bytes{mountpoint=\"/\",fstype!~\"tmpfs|overlay\"}",
           "legendFormat": "Free % ({{instance}})"
         }
       ],
@@ -264,6 +264,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
+      "description": "Plots the derivative of free space, not used space — a filling disk shows a negative number here.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -294,11 +295,11 @@
       },
       "targets": [
         {
-          "expr": "deriv(node_filesystem_avail_bytes{mountpoint=\"/\"}[6h])",
+          "expr": "deriv(node_filesystem_avail_bytes{mountpoint=\"/\",fstype!~\"tmpfs|overlay\"}[6h])",
           "legendFormat": "Growth rate ({{instance}})"
         }
       ],
-      "title": "Disk Growth Rate",
+      "title": "Free Space Trend",
       "type": "timeseries"
     },
     {
@@ -619,7 +620,7 @@
       },
       "targets": [
         {
-          "expr": "node_filesystem_avail_bytes{mountpoint=\"/\"} / node_filesystem_size_bytes{mountpoint=\"/\"}",
+          "expr": "node_filesystem_avail_bytes{mountpoint=\"/\",fstype!~\"tmpfs|overlay\"} / node_filesystem_size_bytes{mountpoint=\"/\",fstype!~\"tmpfs|overlay\"}",
           "legendFormat": "Free %"
         }
       ],

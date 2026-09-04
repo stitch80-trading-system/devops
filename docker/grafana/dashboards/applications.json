@@ -198,11 +198,11 @@
       },
       "targets": [
         {
-          "expr": "binance_producer_kafka_records_failed_total",
+          "expr": "increase(binance_producer_kafka_records_failed_total{job=\"binance-kafka-producer\"}[1h])",
           "legendFormat": "Kafka Records Failed"
         }
       ],
-      "title": "Kafka Records Failed",
+      "title": "Kafka Records Failed (last 1h)",
       "type": "stat"
     },
     {
@@ -241,11 +241,11 @@
       "targets": [
         {
           "expr": "jvm_memory_used_bytes{job=\"binance-kafka-producer\", area=\"heap\"}",
-          "legendFormat": "Used heap"
+          "legendFormat": "Used heap ({{id}})"
         },
         {
           "expr": "jvm_memory_max_bytes{job=\"binance-kafka-producer\", area=\"heap\"}",
-          "legendFormat": "Max heap"
+          "legendFormat": "Max heap ({{id}})"
         }
       ],
       "title": "JVM Heap Used vs Max",
@@ -329,7 +329,7 @@
       "targets": [
         {
           "expr": "rate(jvm_gc_pause_seconds_sum{job=\"binance-kafka-producer\"}[1m]) / rate(jvm_gc_pause_seconds_count{job=\"binance-kafka-producer\"}[1m])",
-          "legendFormat": "Avg GC pause"
+          "legendFormat": "Avg GC pause ({{action}} {{cause}})"
         }
       ],
       "title": "GC Pause Duration (avg)",
@@ -552,11 +552,11 @@
       },
       "targets": [
         {
-          "expr": "hyperliquid_producer_kafka_records_failed_total",
+          "expr": "increase(hyperliquid_producer_kafka_records_failed_total{job=\"hyperliquid-kafka-producer\"}[1h])",
           "legendFormat": "Kafka Records Failed"
         }
       ],
-      "title": "Kafka Records Failed",
+      "title": "Kafka Records Failed (last 1h)",
       "type": "stat"
     },
     {
@@ -595,11 +595,11 @@
       "targets": [
         {
           "expr": "jvm_memory_used_bytes{job=\"hyperliquid-kafka-producer\", area=\"heap\"}",
-          "legendFormat": "Used heap"
+          "legendFormat": "Used heap ({{id}})"
         },
         {
           "expr": "jvm_memory_max_bytes{job=\"hyperliquid-kafka-producer\", area=\"heap\"}",
-          "legendFormat": "Max heap"
+          "legendFormat": "Max heap ({{id}})"
         }
       ],
       "title": "JVM Heap Used vs Max",
@@ -683,7 +683,7 @@
       "targets": [
         {
           "expr": "rate(jvm_gc_pause_seconds_sum{job=\"hyperliquid-kafka-producer\"}[1m]) / rate(jvm_gc_pause_seconds_count{job=\"hyperliquid-kafka-producer\"}[1m])",
-          "legendFormat": "Avg GC pause"
+          "legendFormat": "Avg GC pause ({{action}} {{cause}})"
         }
       ],
       "title": "GC Pause Duration (avg)",
@@ -906,11 +906,11 @@
       },
       "targets": [
         {
-          "expr": "notification_telegram_api_errors_total{job=\"notification-service\"}",
+          "expr": "increase(notification_telegram_api_errors_total{job=\"notification-service\"}[1h])",
           "legendFormat": "Telegram API Errors"
         }
       ],
-      "title": "Telegram API Errors",
+      "title": "Telegram API Errors (last 1h)",
       "type": "stat"
     },
     {
@@ -949,11 +949,11 @@
       "targets": [
         {
           "expr": "jvm_memory_used_bytes{job=\"notification-service\", area=\"heap\"}",
-          "legendFormat": "Used heap"
+          "legendFormat": "Used heap ({{id}})"
         },
         {
           "expr": "jvm_memory_max_bytes{job=\"notification-service\", area=\"heap\"}",
-          "legendFormat": "Max heap"
+          "legendFormat": "Max heap ({{id}})"
         }
       ],
       "title": "JVM Heap Used vs Max",
@@ -1037,7 +1037,7 @@
       "targets": [
         {
           "expr": "rate(jvm_gc_pause_seconds_sum{job=\"notification-service\"}[1m]) / rate(jvm_gc_pause_seconds_count{job=\"notification-service\"}[1m])",
-          "legendFormat": "Avg GC pause"
+          "legendFormat": "Avg GC pause ({{action}} {{cause}})"
         }
       ],
       "title": "GC Pause Duration (avg)",
@@ -1261,11 +1261,11 @@
       },
       "targets": [
         {
-          "expr": "processing_htf_veto_missing_state_total{job=\"trading-data-processing-core\"}",
+          "expr": "increase(processing_htf_veto_missing_state_total{job=\"trading-data-processing-core\"}[1h])",
           "legendFormat": "HTF Veto Missing State"
         }
       ],
-      "title": "HTF Veto Missing State",
+      "title": "HTF Veto Missing State (last 1h)",
       "type": "stat"
     },
     {
@@ -1305,11 +1305,11 @@
       "targets": [
         {
           "expr": "jvm_memory_used_bytes{job=\"trading-data-processing-core\", area=\"heap\"}",
-          "legendFormat": "Used heap"
+          "legendFormat": "Used heap ({{id}})"
         },
         {
           "expr": "jvm_memory_max_bytes{job=\"trading-data-processing-core\", area=\"heap\"}",
-          "legendFormat": "Max heap"
+          "legendFormat": "Max heap ({{id}})"
         }
       ],
       "title": "JVM Heap Used vs Max",
@@ -1395,7 +1395,7 @@
       "targets": [
         {
           "expr": "rate(jvm_gc_pause_seconds_sum{job=\"trading-data-processing-core\"}[1m]) / rate(jvm_gc_pause_seconds_count{job=\"trading-data-processing-core\"}[1m])",
-          "legendFormat": "Avg GC pause"
+          "legendFormat": "Avg GC pause ({{action}} {{cause}})"
         }
       ],
       "title": "GC Pause Duration (avg)",

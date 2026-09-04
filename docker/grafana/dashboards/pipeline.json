@@ -72,8 +72,8 @@
       },
       "targets": [
         {
-          "expr": "kafka_consumergroup_lag",
-          "legendFormat": "{{consumergroup}} / {{topic}} (partition {{partition}})"
+          "expr": "sum by (consumergroup, topic) (kafka_consumergroup_lag)",
+          "legendFormat": "{{consumergroup}} / {{topic}}"
         }
       ],
       "title": "Kafka Consumer Lag by Group / Topic",
@@ -443,7 +443,7 @@
       },
       "targets": [
         {
-          "expr": "pg_stat_database_numbackends",
+          "expr": "pg_stat_database_numbackends{datname=\"trading_data\"}",
           "legendFormat": "{{datname}}"
         }
       ],
@@ -492,7 +492,7 @@
       },
       "targets": [
         {
-          "expr": "pg_database_size_bytes",
+          "expr": "pg_database_size_bytes{datname=\"trading_data\"}",
           "legendFormat": "{{datname}}"
         }
       ],

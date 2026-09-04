@@ -350,14 +350,10 @@ services:
       - "127.0.0.1:3000:3000"
     depends_on:
       - prometheus
-      - timescaledb
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set in .env.prod}
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
-      TIMESCALEDB_DB: ${TIMESCALEDB_DB}
-      TIMESCALEDB_USER: ${TIMESCALEDB_USER}
-      TIMESCALEDB_PASSWORD: ${TIMESCALEDB_PASSWORD}
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
