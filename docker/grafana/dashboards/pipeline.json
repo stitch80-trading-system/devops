@@ -17,7 +17,7 @@
   "annotations": {
     "list": []
   },
-  "description": "End-to-end pipeline health \u2014 Kafka consumer lag, candle/signal throughput, and Postgres.",
+  "description": "End-to-end pipeline health — Kafka consumer lag, a cross-service flow summary, and Postgres. This page is the chain at a glance only; each service's own dashboard owns its full metric detail.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -27,11 +27,220 @@
   "panels": [
     {
       "collapsed": false,
+      "description": "Chain overview only — Ingest → Processed → Signals → Delivered, one compact counter per stage so a break in the flow is visible at a glance. Full detail lives on each service's own dashboard.",
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 0
+      },
+      "id": 520,
+      "title": "End-to-end flow",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 0,
+        "y": 1
+      },
+      "id": 521,
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(binance_producer_kafka_records_sent_total{job=\"binance-kafka-producer\"}[$__rate_interval])) + sum(rate(hyperliquid_producer_kafka_records_sent_total{job=\"hyperliquid-kafka-producer\"}[$__rate_interval]))",
+          "legendFormat": "Ingest / s"
+        }
+      ],
+      "title": "Ingest",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 6,
+        "y": 1
+      },
+      "id": 522,
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(processing_candles_total{job=\"trading-data-processing-core\",type=\"processed\"}[$__rate_interval]))",
+          "legendFormat": "Processed / s"
+        }
+      ],
+      "title": "Processed",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 12,
+        "y": 1
+      },
+      "id": 523,
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(processing_signals_total{job=\"trading-data-processing-core\"}[$__rate_interval]))",
+          "legendFormat": "Signals / s"
+        }
+      ],
+      "title": "Signals",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 18,
+        "y": 1
+      },
+      "id": 524,
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(notification_sent_total{job=\"notification-service\",status=\"sent\"}[$__rate_interval]))",
+          "legendFormat": "Delivered / s"
+        }
+      ],
+      "title": "Delivered",
+      "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 6
       },
       "id": 500,
       "title": "Kafka",
@@ -55,7 +264,7 @@
         "h": 10,
         "w": 24,
         "x": 0,
-        "y": 1
+        "y": 7
       },
       "id": 501,
       "options": {
@@ -107,7 +316,7 @@
         "h": 5,
         "w": 12,
         "x": 0,
-        "y": 11
+        "y": 17
       },
       "id": 502,
       "options": {
@@ -156,7 +365,7 @@
         "h": 5,
         "w": 12,
         "x": 12,
-        "y": 11
+        "y": 17
       },
       "id": 503,
       "options": {
@@ -184,153 +393,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 16
-      },
-      "id": 505,
-      "title": "Pipeline Throughput",
-      "type": "row"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "unit": "short"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 17
-      },
-      "id": 506,
-      "options": {
-        "legend": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "single"
-        }
-      },
-      "targets": [
-        {
-          "expr": "rate(processing_candles_total{type=\"processed\"}[$__rate_interval])",
-          "legendFormat": "Processed / s"
-        },
-        {
-          "expr": "rate(processing_candles_total{type=\"skipped\"}[$__rate_interval])",
-          "legendFormat": "Skipped / s"
-        }
-      ],
-      "title": "Candles Processed / Skipped Rate",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "unit": "short"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 17
-      },
-      "id": 507,
-      "options": {
-        "legend": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "single"
-        }
-      },
-      "targets": [
-        {
-          "expr": "rate(processing_signals_generated_total{signal=\"BUY\"}[$__rate_interval])",
-          "legendFormat": "BUY / s"
-        },
-        {
-          "expr": "rate(processing_signals_generated_total{signal=\"SELL\"}[$__rate_interval])",
-          "legendFormat": "SELL / s"
-        }
-      ],
-      "title": "Signals Generated (BUY / SELL)",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "unit": "s"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 24,
-        "x": 0,
-        "y": 25
-      },
-      "id": 508,
-      "options": {
-        "legend": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "single"
-        }
-      },
-      "targets": [
-        {
-          "expr": "rate(processing_candle_duration_seconds_sum[$__rate_interval]) / rate(processing_candle_duration_seconds_count[$__rate_interval])",
-          "legendFormat": "Avg duration"
-        }
-      ],
-      "title": "Candle Processing Duration (avg)",
-      "type": "timeseries"
-    },
-    {
-      "collapsed": false,
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 33
+        "y": 22
       },
       "id": 509,
       "title": "Database",
@@ -380,7 +443,7 @@
         "h": 5,
         "w": 8,
         "x": 0,
-        "y": 34
+        "y": 23
       },
       "id": 510,
       "options": {
@@ -429,7 +492,7 @@
         "h": 5,
         "w": 8,
         "x": 8,
-        "y": 34
+        "y": 23
       },
       "id": 511,
       "options": {
@@ -478,7 +541,7 @@
         "h": 5,
         "w": 8,
         "x": 16,
-        "y": 34
+        "y": 23
       },
       "id": 512,
       "options": {
@@ -518,7 +581,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 39
+        "y": 28
       },
       "id": 513,
       "options": {
@@ -572,7 +635,7 @@
   },
   "timepicker": {},
   "timezone": "browser",
-  "title": "Monitoring \u2014 Pipeline",
+  "title": "Monitoring — Pipeline",
   "uid": "mon-pipeline",
   "version": 1
 }
