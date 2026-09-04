@@ -72,11 +72,11 @@
       },
       "targets": [
         {
-          "expr": "rate(binance_producer_kafka_records_sent_total[1m])",
+          "expr": "rate(binance_producer_kafka_records_sent_total[$__rate_interval])",
           "legendFormat": "Records sent / s"
         },
         {
-          "expr": "rate(binance_producer_kafka_records_failed_total[1m])",
+          "expr": "rate(binance_producer_kafka_records_failed_total[$__rate_interval])",
           "legendFormat": "Records failed / s"
         }
       ],
@@ -118,7 +118,7 @@
       },
       "targets": [
         {
-          "expr": "rate(binance_producer_websocket_messages_processed_total[1m])",
+          "expr": "rate(binance_producer_websocket_messages_processed_total[$__rate_interval])",
           "legendFormat": "Messages / s"
         }
       ],
@@ -496,7 +496,7 @@
       },
       "targets": [
         {
-          "expr": "rate(jvm_gc_pause_seconds_sum{job=\"binance-kafka-producer\"}[5m]) / rate(jvm_gc_pause_seconds_count{job=\"binance-kafka-producer\"}[5m])",
+          "expr": "rate(jvm_gc_pause_seconds_sum{job=\"binance-kafka-producer\"}[$__rate_interval]) / rate(jvm_gc_pause_seconds_count{job=\"binance-kafka-producer\"}[$__rate_interval])",
           "legendFormat": "Avg GC pause ({{action}} {{cause}})"
         }
       ],

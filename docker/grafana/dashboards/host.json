@@ -74,7 +74,7 @@
       },
       "targets": [
         {
-          "expr": "1 - rate(node_cpu_seconds_total{mode=\"idle\"}[5m])",
+          "expr": "1 - rate(node_cpu_seconds_total{mode=\"idle\"}[$__rate_interval])",
           "legendFormat": "cpu {{cpu}} ({{instance}})"
         }
       ],
@@ -264,7 +264,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Plots the derivative of free space, not used space — a filling disk shows a negative number here.",
+      "description": "Plots the derivative of free space, not used space \u2014 a filling disk shows a negative number here.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -349,7 +349,7 @@
       },
       "targets": [
         {
-          "expr": "rate(node_network_receive_bytes_total{device!=\"lo\"}[5m])",
+          "expr": "rate(node_network_receive_bytes_total{device!=\"lo\"}[$__rate_interval])",
           "legendFormat": "{{device}} rx ({{instance}})"
         }
       ],
@@ -391,7 +391,7 @@
       },
       "targets": [
         {
-          "expr": "rate(node_network_transmit_bytes_total{device!=\"lo\"}[5m])",
+          "expr": "rate(node_network_transmit_bytes_total{device!=\"lo\"}[$__rate_interval])",
           "legendFormat": "{{device}} tx ({{instance}})"
         }
       ],
@@ -514,7 +514,7 @@
       },
       "targets": [
         {
-          "expr": "avg(1 - rate(node_cpu_seconds_total{mode=\"idle\"}[5m]))",
+          "expr": "avg(1 - rate(node_cpu_seconds_total{mode=\"idle\"}[$__rate_interval]))",
           "legendFormat": "CPU"
         }
       ],
@@ -705,7 +705,7 @@
   },
   "timepicker": {},
   "timezone": "browser",
-  "title": "Monitoring — Host",
+  "title": "Monitoring \u2014 Host",
   "uid": "mon-host",
   "version": 1
 }

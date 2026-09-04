@@ -72,7 +72,7 @@
       },
       "targets": [
         {
-          "expr": "rate(container_cpu_usage_seconds_total{name!=\"\"}[5m])",
+          "expr": "rate(container_cpu_usage_seconds_total{name!=\"\"}[$__rate_interval])",
           "legendFormat": "{{name}}"
         }
       ],
@@ -138,7 +138,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Only includes containers with a memory limit set (container_spec_memory_limit_bytes > 0) — same guard as the ContainerNearMemoryLimit alert. Without it, a container with no limit divides by zero and renders as +Inf.",
+      "description": "Only includes containers with a memory limit set (container_spec_memory_limit_bytes > 0) \u2014 same guard as the ContainerNearMemoryLimit alert. Without it, a container with no limit divides by zero and renders as +Inf.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -246,7 +246,7 @@
       },
       "targets": [
         {
-          "expr": "rate(container_network_receive_bytes_total{name!=\"\"}[5m])",
+          "expr": "rate(container_network_receive_bytes_total{name!=\"\"}[$__rate_interval])",
           "legendFormat": "{{name}} {{interface}}"
         }
       ],
@@ -288,7 +288,7 @@
       },
       "targets": [
         {
-          "expr": "rate(container_network_transmit_bytes_total{name!=\"\"}[5m])",
+          "expr": "rate(container_network_transmit_bytes_total{name!=\"\"}[$__rate_interval])",
           "legendFormat": "{{name}} {{interface}}"
         }
       ],
@@ -312,7 +312,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Usage % is blank for containers with no memory limit set — same guard as the ContainerNearMemoryLimit alert. A Limit of 0 B means cAdvisor reports no limit configured for that container, not a limit of zero bytes.",
+      "description": "Usage % is blank for containers with no memory limit set \u2014 same guard as the ContainerNearMemoryLimit alert. A Limit of 0 B means cAdvisor reports no limit configured for that container, not a limit of zero bytes.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -419,7 +419,7 @@
           "refId": "C"
         }
       ],
-      "title": "Containers — Limit and Current Usage",
+      "title": "Containers \u2014 Limit and Current Usage",
       "transformations": [
         {
           "id": "merge",
@@ -457,7 +457,7 @@
   },
   "timepicker": {},
   "timezone": "browser",
-  "title": "Monitoring — Containers",
+  "title": "Monitoring \u2014 Containers",
   "uid": "mon-containers",
   "version": 1
 }

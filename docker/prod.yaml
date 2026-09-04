@@ -354,6 +354,10 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set in .env.prod}
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
+      # Resolves $PROM_SCRAPE_INTERVAL in the Prometheus datasource, which drives
+      # $__rate_interval in every dashboard. Must match this stack's slowest scrape
+      # interval (prod scrape_interval).
+      PROM_SCRAPE_INTERVAL: 30s
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
