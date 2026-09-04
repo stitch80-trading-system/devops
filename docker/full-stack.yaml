@@ -269,9 +269,16 @@ services:
       - "--kafka.server=kafka-2:9090"
       - "--kafka.server=kafka-3:9090"
     depends_on:
-      - kafka-1
-      - kafka-2
-      - kafka-3
+      # service_healthy, not the plain list form. The plain form waits only for the
+      # containers to start, so the exporter dials brokers that are not yet accepting
+      # connections, exits fatally, and is rescued only by the restart policy. Verified
+      # 2026-09-04: every stack boot produced one crash before this.
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
 
   # ── Postgres exporter ──
   postgres-exporter:
