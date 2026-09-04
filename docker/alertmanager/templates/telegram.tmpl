@@ -8,6 +8,10 @@
 
    parse_mode is '' (plain text) in alertmanager.yml, so nothing here needs HTML
    escaping — and nothing here may rely on HTML either.
+
+   The firing and resolved cases are two separate range blocks on purpose. The
+   summary annotation is written for the firing case ("X is down"), so reusing
+   it under a RESOLVED headline produces a message that contradicts itself.
 */}}
 
 {{ define "telegram.headline" -}}
@@ -17,9 +21,11 @@
 {{ define "telegram.body" -}}
 {{ template "telegram.headline" . }}
 {{ len .Alerts }} × {{ if .CommonLabels.alertname }}{{ .CommonLabels.alertname }}{{ else }}alerts{{ end }}
-{{ range .Alerts }}
+{{ if eq .Status "firing" }}{{ range .Alerts }}
 • {{ if .Annotations.summary }}{{ .Annotations.summary }}{{ else }}{{ .Labels.alertname }}{{ end }}{{ if .Labels.instance }}  ({{ .Labels.instance }}){{ end }}
-{{- end }}
+{{- end }}{{ else }}{{ range .Alerts }}
+• {{ if .Labels.job }}{{ .Labels.job }}{{ else }}{{ .Labels.alertname }}{{ end }}{{ if .Labels.instance }}  ({{ .Labels.instance }}){{ end }}
+{{- end }}{{ end }}
 
 silence: {{ .ExternalURL }}/#/alerts
 {{- end }}

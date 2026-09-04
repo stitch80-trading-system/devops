@@ -9,7 +9,7 @@ groups:
         for: 10m
         labels: { severity: warning }
         annotations:
-          summary: "Disk space low on {{ $labels.instance }}"
+          summary: "Root filesystem low on free space"
           description: "Root filesystem on {{ $labels.instance }} has {{ $value | humanizePercentage }} free (threshold 15%)."
 
       # Historical loaders are job-driven — up == 0 is their normal idle state
