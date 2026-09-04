@@ -13,6 +13,21 @@
 templates:
   - /etc/alertmanager/templates/*.tmpl
 
+# Two behaviours that look like breakage but are not. Both cost real debugging
+# time on 2026-09-04, so they are written down here:
+#
+#  1. After an Alertmanager restart you may get NO notification for an alert that
+#     is plainly firing. The notification log is persisted in the alertmanager-data
+#     volume, so a group already notified before the restart stays silent until
+#     repeat_interval (below) elapses. Zero sent, zero failed, nothing in the log.
+#     To force a notification for testing, post a synthetic alert with an alertname
+#     that has never been used — group_by is alertname, so it forms a new group.
+#
+#  2. Every config reload (SIGHUP) restarts the dispatcher and RESETS group_wait
+#     for every pending group. Reloading repeatedly while testing therefore keeps
+#     restarting the timer, and nothing is ever sent. Change the config once, then
+#     wait group_wait out without touching it.
+
 route:
   receiver: telegram-admin
   group_by: ['alertname']
