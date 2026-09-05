@@ -347,6 +347,26 @@ services:
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana-data:/var/lib/grafana
 
+  # ── Frontend (chart viewer) ──
+  # Opt-in only: services with no `profiles` key (everything above) start on a
+  # plain `docker compose up -d`; this one does not. Start it explicitly with
+  # `docker compose -f full-stack.yaml --profile frontend up -d`.
+  frontend:
+    build:
+      context: ../../trading-frontend
+      dockerfile: Dockerfile
+    container_name: trading-frontend
+    restart: unless-stopped
+    profiles: ["frontend"]
+    ports:
+      # Host 3001, not 3000: grafana already binds 3000 in this file.
+      - "3001:3000"
+    environment:
+      DATABASE_URL: postgresql://${TIMESCALEDB_USER}:${TIMESCALEDB_PASSWORD}@timescaledb:5432/${TIMESCALEDB_DB}
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+
 volumes:
   kafka-1-data:
   kafka-2-data:
