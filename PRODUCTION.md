@@ -21,8 +21,6 @@ share volumes or container names.
 | Prometheus | 5s scrape, 7d retention | 30s scrape, 30d retention |
 | Historical data loaders | run on demand | not deployed |
 
-The CoinGecko Connect source (`connect/coingecko-markets-source.json`) is also not part
-of production — nothing in the Signal Engine consumes it. Add it back if that changes.
 
 ## Single-broker requirements
 
