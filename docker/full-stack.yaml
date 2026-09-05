@@ -366,6 +366,21 @@ services:
     depends_on:
       timescaledb:
         condition: service_healthy
+    healthcheck:
+      # Hits the app's own port with `node`, not curl/wget — the node:24-alpine
+      # runtime image (see ../../trading-frontend/Dockerfile) guarantees node
+      # but not either of those. `/` server-renders (redirecting to /charts)
+      # without touching the database, so this is a liveness check on the
+      # Next.js process itself, same tier as the other services' healthchecks.
+      # Block-scalar (not a quoted flow string) so the `? 0 :` ternary's
+      # colon-space doesn't get parsed as a YAML mapping separator.
+      test:
+        - CMD-SHELL
+        - |-
+          node -e 'require("http").get("http://localhost:3000/", r => process.exit(r.statusCode < 500 ? 0 : 1)).on("error", () => process.exit(1))'
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
 volumes:
   kafka-1-data:
