@@ -14,33 +14,57 @@ end up in the universe.
 
 Candidate dict contract (what fetch_binance()/fetch_hyperliquid() must produce,
 and all screen() ever reads):
-    symbol             str    storage_symbol convention (e.g. 'BTCUSDT', or the
-                                bare coin name on Hyperliquid's main dex)
-    venue              str    'binance' | 'hyperliquid'
-    oi_usd             float  open interest, USD notional
-    vol_usd_24h        float  24h traded volume, USD notional
-    history_days       float  days of trading history
-    funding_apr        float  annualised funding rate, percent (may be negative)
-    funding_sd         float  standard deviation of the funding rate, annualised percent
-    ann_vol_pct        float  annualised volatility, percent
-    efficiency_ratio   float  0..1 trend-efficiency measure
-    is_hourly_funding  bool   True if funding settles on an interval that is
-                                anomalously short FOR THAT VENUE
+    symbol             str          storage_symbol convention (e.g. 'BTCUSDT', or
+                                       the bare coin name on Hyperliquid's main dex)
+    venue              str          'binance' | 'hyperliquid'
+    oi_usd             float|None   open interest, USD notional
+    vol_usd_24h        float        24h traded volume, USD notional
+    history_days       float|None   days of trading history
+    funding_apr        float|None   annualised funding rate, percent (may be negative)
+    funding_sd         float|None   standard deviation of the funding rate, annualised percent
+    ann_vol_pct        float|None   annualised volatility, percent
+    efficiency_ratio   float|None   0..1 trend-efficiency measure
+    is_hourly_funding  bool|None    True if funding settles on an interval that is
+                                       anomalously short for a standard perpetual
 
-Endpoint scope and what it means for fetch accuracy (verified live 2026-09-07):
-Binance is limited to exactly three endpoints per the task brief -- exchangeInfo,
-the bulk (no ?symbol=) ticker/24hr, and the bulk premiumIndex -- none of which
-carry open interest, funding-rate history, multi-day price history, or the
-`fundingIntervalHours` flag (/fapi/v1/fundingInfo, out of scope). Hyperliquid is
-limited to one call, metaAndAssetCtxs, scoped to the main perp dex only (the
-brief's documented payload carries no `dex` parameter, so HIP-3 sub-dexes like
-`xyz:*` are not enumerated here). Where the specified calls cannot supply a real
-number, fetch_binance()/_binance_candidate() and fetch_hyperliquid()/
-_hyperliquid_candidate() use a clearly-commented, honest proxy or placeholder
-rather than a fabricated one -- see the comments at each field below. None of this
-affects screen()'s own correctness: every filter's boundary is proven by the unit
-tests directly, using constructed candidates, independent of what a live fetch can
-or cannot measure.
+None on any field other than symbol/venue/vol_usd_24h means "not measured for
+this candidate" -- see "Unscreenable", below. It is never a guessed number.
+
+Endpoint scope (fix round 1, verified live 2026-09-08): fetch_binance() now makes
+three bulk calls (exchangeInfo, ticker/24hr, premiumIndex), a fourth bulk call
+(fundingInfo, the per-symbol funding-interval override list), and three PER-SYMBOL
+calls for every surviving USDT-M perpetual candidate -- openInterest, a funding-rate
+history, and a CORRELATION_WINDOW_DAYS-day klines window (see BINANCE_SLEEP_S and
+CORRELATION_WINDOW_DAYS below for the rate-limit and window-size reasoning).
+fetch_hyperliquid() is still exactly the one call from the original task brief,
+metaAndAssetCtxs, main dex only (its documented payload carries no `dex` parameter,
+so HIP-3 sub-dexes such as `xyz:*` are not enumerated here).
+
+Round 0 (commit 6ae22b7) scoped fetch_binance() to three bulk calls only, per that
+round's dispatch. That scope carried no open interest, funding-rate history,
+multi-day price history, or per-symbol funding-interval flag, so oi_usd, funding_sd,
+ann_vol_pct, efficiency_ratio and is_hourly_funding were built from placeholders
+that silently disabled five of the eight filters -- see task-5-report.md's "Fix
+round 1" section for the full accounting of what was broken and why. This round
+fetches the real thing instead, wherever a venue call for it exists. Where none
+does -- Hyperliquid has no per-symbol listing-date, funding-history, or reliable
+multi-day price-series endpoint in this round's scope (candleSnapshot's windowing
+is documented as "not characterizable" by the Phase 5 handoff: deterministic, but
+with no coherent rule, and the window size is load-bearing rather than a
+performance knob) -- the candidate's field is None. Never a fabricated number
+either way: this is the rule for this round, "measure, or refuse."
+
+Unscreenable: screen() now has a third outcome besides passed and rejected. A
+candidate whose field for some ACTIVE filter is None cannot be judged against
+that filter, and a partial judgement is not a judgement -- so it is judged
+against none of them. It is reported via ScreenResult.unscreenable_by (keyed by
+the filter whose input was missing, symmetric with rejected_by) and appears in
+neither passed nor rejected_by. exclude_hourly_funding is the one filter that is
+sometimes inactive; a None is_hourly_funding never makes a candidate unscreenable
+while exclude_hourly_funding is False, the same short-circuit _failing_filters()
+itself already uses for that switch. write_draft() refuses to run at all -- before
+touching the connection -- while any candidate is unscreenable, or while the run
+screened zero candidates: see UnscreenableRun.
 
 write_draft() never inserts or updates `listing` or `instrument`: a passing
 candidate whose storage_symbol has no existing listing is reported, not created --
@@ -54,8 +78,10 @@ import argparse
 import datetime as dt
 import json
 import math
+import statistics
 import sys
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 
@@ -67,18 +93,30 @@ import registry_seed
 HTTP_TIMEOUT_S = 15.0
 
 BINANCE_BASE_URL = 'https://fapi.binance.com'
-# Futures weight budget is 2400/min, not spot's 6000 (verified Phase 5). Three bulk
-# calls are nowhere near that ceiling, but the brief asks for spacing regardless.
+# Futures weight budget is 2400/min, not spot's 6000 (verified Phase 5). Spacing
+# every call -- bulk and per-symbol alike -- by this keeps the three per-symbol
+# calls this round adds nowhere near that ceiling even across ~500+ symbols.
 BINANCE_SLEEP_S = 0.15
+# /fapi/v1/fundingRate's own max; 1000 records at the default 8h interval is
+# ~333 days of history, comfortably more than one funding cycle's worth of
+# dispersion to measure a standard deviation from.
+BINANCE_FUNDING_HISTORY_LIMIT = 1000
+# The correlation window docs/CONTEXT.md's Cluster entry defines: "A correlation
+# group at rho >= 0.7 over 136 days of returns" (also 006-instrument-registry.sql's
+# instrument.cluster_id comment). Reused here, not re-decided: a screener that
+# measures trend/volatility over a different window than the one clustering and
+# correlation research already uses would be answering a subtly different question.
+CORRELATION_WINDOW_DAYS = 136
 
 HYPERLIQUID_URL = 'https://api.hyperliquid.xyz/info'
-# metaAndAssetCtxs carries no listing-date field and no history endpoint is in this
-# call's scope -- a generous constant, comfortably clear of min_history_days, stands
-# in until a real listing-date source exists for Hyperliquid.
-HYPERLIQUID_ASSUMED_HISTORY_DAYS = 1000.0
-# No same-day OHLC in scope either (assetCtxs has markPx/midPx/prevDayPx/oraclePx,
-# no high/low) -- a neutral constant stands in for a real trend-efficiency measurement.
-HYPERLIQUID_ASSUMED_EFFICIENCY_RATIO = 0.5
+# Confirmed against Hyperliquid's own docs (fetched 2026-09-08):
+# https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding --
+# "The funding rate on Hyperliquid is paid every hour ... funding is paid every
+# hour at one eighth of the computed rate for each hour." This also corroborates
+# _hyperliquid_candidate()'s funding_apr math below, which has annualised
+# ctx['funding'] as an hourly rate (x24x365) since round 0. A real, venue-wide
+# measurement, not a per-symbol guess -- see rule 2 of the fix-round brief.
+HYPERLIQUID_FUNDING_IS_HOURLY = True
 
 # Canonical order, matching the table in the task brief. Used both for the order in
 # which screen() checks a candidate and for stable report printing.
@@ -116,6 +154,7 @@ class Filters:
 class ScreenResult:
     passed: list
     rejected_by: dict          # filter name -> [symbol, ...], in candidate-input order
+    unscreenable_by: dict      # filter name -> [symbol, ...], the input that was None
     screened_count: int
     filters: Filters            # carried through so write_draft() can record accurate
                                  # provenance in screener_run.filters without a second
@@ -129,6 +168,13 @@ class WriteDraftResult:
     member_count: int
     matched_listing_count: int
     unmatched_symbols: list     # passed the screen, but storage_symbol has no listing row
+
+
+class UnscreenableRun(Exception):
+    """write_draft refuses to run while any candidate is unscreenable, or while the
+    run screened zero candidates: a draft universe_version must never record a
+    threshold in screener_run.filters that was not genuinely applied to every
+    candidate the run counted as screened."""
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -152,27 +198,38 @@ def _http_post_json(url: str, payload: dict):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Binance -- exchangeInfo + bulk ticker/24hr + bulk premiumIndex. Fetch does I/O
-# and shape-mapping only; every filter decision lives in screen().
+# Binance -- exchangeInfo + bulk ticker/24hr + bulk premiumIndex + bulk fundingInfo,
+# then three PER-SYMBOL calls per surviving candidate. Fetch does I/O and
+# shape-mapping only; every filter decision lives in screen().
 # ─────────────────────────────────────────────────────────────────────────────
 
-def fetch_binance() -> list:
+def fetch_binance(limit: int | None = None) -> list:
     """
-    Three calls: exchangeInfo for the USDT-M perpetual contract list, then the
-    bulk (no ?symbol=) ticker/24hr and premiumIndex calls for the whole exchange
-    at once -- not one call per symbol. Spaced by BINANCE_SLEEP_S per the brief.
+    Four bulk calls (no ?symbol=) for the whole exchange at once, then three
+    PER-SYMBOL calls (openInterest, fundingRate history, klines) for every
+    candidate that survives the bulk filtering -- capped to the first `limit` of
+    them when given, so a smoke test doesn't have to pay for the full sweep.
+    Every call, bulk or per-symbol, is spaced by BINANCE_SLEEP_S.
     """
     exchange_info = _http_get_json(f'{BINANCE_BASE_URL}/fapi/v1/exchangeInfo')
     time.sleep(BINANCE_SLEEP_S)
     tickers = _http_get_json(f'{BINANCE_BASE_URL}/fapi/v1/ticker/24hr')
     time.sleep(BINANCE_SLEEP_S)
     premiums = _http_get_json(f'{BINANCE_BASE_URL}/fapi/v1/premiumIndex')
+    time.sleep(BINANCE_SLEEP_S)
+    # Bulk, no ?symbol= -- Binance's documented semantic (Get Funding Rate Info):
+    # this lists ONLY symbols with a non-default fundingIntervalHours. A symbol
+    # absent here is on the platform default (8h, i.e. NOT hourly) -- that is a
+    # documented venue semantic, not a placeholder, so absence maps to False below.
+    funding_info = _http_get_json(f'{BINANCE_BASE_URL}/fapi/v1/fundingInfo')
+    time.sleep(BINANCE_SLEEP_S)
 
     ticker_by_symbol = {t['symbol']: t for t in tickers}
     premium_by_symbol = {p['symbol']: p for p in premiums}
+    funding_interval_hours_by_symbol = {f['symbol']: f['fundingIntervalHours'] for f in funding_info}
 
     now_ms = time.time() * 1000.0
-    candidates = []
+    to_fetch = []
     for s in exchange_info.get('symbols', []):
         if (s.get('contractType') != 'PERPETUAL' or s.get('status') != 'TRADING'
                 or s.get('quoteAsset') != 'USDT'):
@@ -181,51 +238,130 @@ def fetch_binance() -> list:
         premium = premium_by_symbol.get(s['symbol'])
         if ticker is None or premium is None:
             continue  # exchangeInfo lists it but the other two calls don't -- can't screen it
-        candidates.append(_binance_candidate(s, ticker, premium, now_ms))
+        to_fetch.append((s, ticker, premium))
+
+    if limit is not None:
+        to_fetch = to_fetch[:limit]
+
+    candidates = []
+    for symbol_info, ticker, premium in to_fetch:
+        symbol = symbol_info['symbol']
+        funding_interval_hours = funding_interval_hours_by_symbol.get(symbol)  # None => default 8h
+        # A handful of real, currently-live Binance perpetuals carry non-ASCII
+        # symbol names (e.g. the CN-market memecoins seen in round 0's live output:
+        # "币安人生USDT", "牛来USDT") -- quote() percent-encodes
+        # them so http.client's request-line ASCII encode doesn't raise. The three
+        # bulk calls above never hit this because none of them puts a symbol in a URL.
+        symbol_qs = urllib.parse.quote(symbol, safe='')
+
+        oi_raw = _http_get_json(f'{BINANCE_BASE_URL}/fapi/v1/openInterest?symbol={symbol_qs}')
+        time.sleep(BINANCE_SLEEP_S)
+        funding_history_raw = _http_get_json(
+            f'{BINANCE_BASE_URL}/fapi/v1/fundingRate?symbol={symbol_qs}&limit={BINANCE_FUNDING_HISTORY_LIMIT}')
+        time.sleep(BINANCE_SLEEP_S)
+        klines_raw = _http_get_json(
+            f'{BINANCE_BASE_URL}/fapi/v1/klines?symbol={symbol_qs}&interval=1d&limit={CORRELATION_WINDOW_DAYS}')
+        time.sleep(BINANCE_SLEEP_S)
+
+        candidates.append(_binance_candidate(
+            symbol_info, ticker, premium, now_ms, oi_raw, funding_history_raw,
+            klines_raw, funding_interval_hours))
     return candidates
 
 
-def _binance_candidate(symbol_info: dict, ticker: dict, premium: dict, now_ms: float) -> dict:
+def _annualised_funding_sd(rates: list, periods_per_year: float):
+    """
+    Population standard deviation of a real per-period funding-rate series (raw
+    decimals straight from /fapi/v1/fundingRate, e.g. 0.0001 for 0.01%), expressed
+    as an annualised percentage. A standard deviation is a spread, not a mean, so
+    it is annualised by sqrt(periods) -- the same convention _ann_vol_and_efficiency
+    below uses for ann_vol_pct -- and NOT funding_apr's linear periods-per-year
+    scaling, which is correct for a mean rate but would overstate a spread.
+
+    None with fewer than two rates: a standard deviation needs at least two points
+    to mean anything, and a guessed number here is exactly what this fix round
+    exists to remove. This is what max_funding_sd was always meant to measure.
+    """
+    if len(rates) < 2:
+        return None
+    return statistics.pstdev(rates) * 100.0 * math.sqrt(periods_per_year)
+
+
+def _ann_vol_and_efficiency(closes: list):
+    """
+    From a real daily-close series (Binance /fapi/v1/klines, up to
+    CORRELATION_WINDOW_DAYS bars -- fewer for a recently-listed symbol):
+
+    ann_vol_pct is the population standard deviation of daily returns, annualised
+    by sqrt(365) -- the same sqrt(365) convention the single-day Parkinson-style
+    proxy this replaces already used.
+
+    efficiency_ratio is Kaufman's Efficiency Ratio: |net price change| over the
+    sum of every day's absolute price change. Naturally in [0, 1], because the
+    total path length can never be less than the net displacement -- the same
+    property the single-bar |close-open|/(high-low) proxy this replaces had.
+
+    (None, None) with fewer than two closes: no return, and therefore no
+    measurement, can be taken from a single price.
+    """
+    if len(closes) < 2:
+        return None, None
+    returns = [(closes[i] - closes[i - 1]) / closes[i - 1] for i in range(1, len(closes))]
+    ann_vol_pct = statistics.pstdev(returns) * 100.0 * math.sqrt(365)
+
+    price_diffs = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+    total_path = sum(abs(d) for d in price_diffs)
+    net_move = abs(closes[-1] - closes[0])
+    efficiency_ratio = (net_move / total_path) if total_path > 0 else 0.0
+
+    return ann_vol_pct, efficiency_ratio
+
+
+def _binance_candidate(symbol_info: dict, ticker: dict, premium: dict, now_ms: float,
+                        oi_raw: dict, funding_history_raw: list, klines_raw: list,
+                        funding_interval_hours) -> dict:
     symbol = symbol_info['symbol']
     onboard_ms = float(symbol_info.get('onboardDate') or 0)
     history_days = max(0.0, (now_ms - onboard_ms) / 86_400_000.0) if onboard_ms else 0.0
 
-    high = float(ticker['highPrice'])
-    low = float(ticker['lowPrice'])
-    last = float(ticker['lastPrice'])
-    open_ = float(ticker['openPrice'])
-    day_range = high - low
     quote_volume = float(ticker.get('quoteVolume') or 0.0)
-
+    mark_price = float(premium['markPrice'])
     funding_rate = float(premium.get('lastFundingRate') or 0.0)
+
+    # fundingInfo lists a symbol only when its interval is non-default (see
+    # fetch_binance()); absence here means the platform default (8h), i.e. False.
+    is_hourly_funding = funding_interval_hours == 1
+
+    oi_qty = oi_raw.get('openInterest') if oi_raw else None
+    oi_usd = float(oi_qty) * mark_price if oi_qty is not None else None
+
+    funding_rates = [float(r['fundingRate']) for r in (funding_history_raw or [])]
+    periods_per_year = 24 * 365 if is_hourly_funding else 3 * 365
+    funding_sd = _annualised_funding_sd(funding_rates, periods_per_year)
+
+    closes = [float(k[4]) for k in (klines_raw or [])]
+    ann_vol_pct, efficiency_ratio = _ann_vol_and_efficiency(closes)
 
     return {
         'symbol': symbol,
         'venue': 'binance',
-        # No open-interest endpoint in this call's three-endpoint scope (see module
-        # docstring) -- 24h quote volume doubles as the liquidity signal for both
-        # min_oi_usd and min_vol_usd_24h on Binance candidates. Documented, not hidden.
-        'oi_usd': quote_volume,
+        'oi_usd': oi_usd,
         'vol_usd_24h': quote_volume,
         'history_days': history_days,
-        # premiumIndex has no fundingIntervalHours field (that's /fapi/v1/fundingInfo,
-        # out of scope) -- annualised assuming the platform-default 8h/3-per-day interval.
+        # premiumIndex has no fundingIntervalHours field itself -- annualised
+        # assuming the platform-default 8h/3-per-day interval, unchanged from
+        # round 0. NOT adjusted per is_hourly_funding even though that flag is now
+        # available (unlike funding_sd's periods_per_year just above): the fix-round
+        # brief named five specific broken filters and max_abs_funding_apr was not
+        # one of them, so this stays as found. See the fix-round report's
+        # "concerns" section -- it is now visibly inconsistent with funding_sd's
+        # interval-aware annualisation for the same hourly-funding candidate, and
+        # is worth revisiting.
         'funding_apr': funding_rate * 3 * 365 * 100.0,
-        # A single current-point funding rate has no dispersion to measure -- no
-        # history endpoint in this call's scope. Documented placeholder, not a
-        # measurement; see the module docstring for why this doesn't weaken
-        # max_funding_sd's own correctness (proven directly against synthetic data).
-        'funding_sd': 0.0,
-        # No price history in scope either: a same-day Parkinson-style range proxy,
-        # annualised, stands in for a real multi-day realised-vol calculation.
-        'ann_vol_pct': (day_range / last * 100.0 * math.sqrt(365)) if last else 0.0,
-        # Single-bar analogue of Kaufman's efficiency ratio: net move over the day's
-        # full range. |close-open| <= high-low always, so this is naturally in [0, 1].
-        'efficiency_ratio': (abs(last - open_) / day_range) if day_range > 0 else 0.0,
-        # /fapi/v1/fundingInfo (which flags the minority of symbols on a shortened
-        # interval) is out of scope; every Binance candidate is conservatively assumed
-        # to be on the platform default (non-hourly) interval.
-        'is_hourly_funding': False,
+        'funding_sd': funding_sd,
+        'ann_vol_pct': ann_vol_pct,
+        'efficiency_ratio': efficiency_ratio,
+        'is_hourly_funding': is_hourly_funding,
     }
 
 
@@ -233,16 +369,22 @@ def _binance_candidate(symbol_info: dict, ticker: dict, premium: dict, now_ms: f
 # Hyperliquid -- one call, main dex only.
 # ─────────────────────────────────────────────────────────────────────────────
 
-def fetch_hyperliquid() -> list:
+def fetch_hyperliquid(limit: int | None = None) -> list:
     """
     One call, scoped to the main perp dex (the brief's one documented payload
     carries no `dex` field) -- HIP-3 sub-dexes such as `xyz:*` are not enumerated
     by this fetch; see the module docstring. Do NOT add submitBatchJobs-style
     per-asset calls here: a single metaAndAssetCtxs call already returns every
-    main-dex asset's context in one response.
+    main-dex asset's context in one response, and submitBatchJobs is a documented
+    rate-limit trap (one un-throttled coroutine per coin against a ~60/min budget --
+    Phase 5 handoff). `limit` truncates the already-fetched universe list, purely
+    for a fast smoke test; it costs no extra calls either way.
     """
     meta, asset_ctxs = _http_post_json(HYPERLIQUID_URL, {'type': 'metaAndAssetCtxs'})
-    return [_hyperliquid_candidate(asset, ctx) for asset, ctx in zip(meta['universe'], asset_ctxs)]
+    pairs = list(zip(meta['universe'], asset_ctxs))
+    if limit is not None:
+        pairs = pairs[:limit]
+    return [_hyperliquid_candidate(asset, ctx) for asset, ctx in pairs]
 
 
 def _hyperliquid_candidate(asset: dict, ctx: dict) -> dict:
@@ -257,21 +399,35 @@ def _hyperliquid_candidate(asset: dict, ctx: dict) -> dict:
         # openInterest is coin-denominated on this endpoint; markPx converts it to USD.
         'oi_usd': float(ctx.get('openInterest') or 0.0) * mark_px,
         'vol_usd_24h': float(ctx.get('dayNtlVlm') or 0.0),
-        'history_days': HYPERLIQUID_ASSUMED_HISTORY_DAYS,
-        # Hyperliquid funding settles hourly -- this rate already IS the per-hour rate.
+        # No listing-date field on this endpoint, and no other endpoint is in this
+        # round's authorised scope for Hyperliquid -- refused (None), not round 0's
+        # "generous constant" (1000 days, comfortably clear of min_history_days for
+        # every candidate, every run: a guess dressed as data, exactly what "measure,
+        # or refuse" exists to remove).
+        'history_days': None,
         'funding_apr': funding_hourly * 24 * 365 * 100.0,
-        'funding_sd': 0.0,  # one point in time; see fetch_binance's identical note above.
-        # markPx vs prevDayPx is one real day-over-day move -- noisier than a proper
-        # multi-day series would be, but genuine data, not a placeholder.
+        # One point in time, same limitation Binance's premiumIndex-only funding_apr
+        # has -- but Binance now has a real fundingRate-history call in scope to
+        # measure a real funding_sd from (see _binance_candidate). No equivalent
+        # per-symbol funding-history endpoint is in this round's authorised scope
+        # for Hyperliquid, so this stays refused (None), not round 0's hardcoded 0.0.
+        'funding_sd': None,
+        # Real, not a placeholder: an actual day-over-day markPx/prevDayPx move,
+        # annualised. This needs no candle series, so it is unaffected by
+        # candleSnapshot's uncharacterizable windowing (Phase 5 handoff) and stays
+        # exactly as round 0 computed it.
         'ann_vol_pct': day_move_pct * math.sqrt(365),
-        'efficiency_ratio': HYPERLIQUID_ASSUMED_EFFICIENCY_RATIO,
-        # Hourly settlement is Hyperliquid's platform-wide norm, not a per-symbol risk
-        # flag the way Binance's minority-of-symbols shortened interval is: flagging
-        # every Hyperliquid candidate here would exclude the whole venue whenever
-        # exclude_hourly_funding is true, including the HIP-3 listings already in the
-        # active universe. This filter means "anomalously short for THIS candidate's
-        # own venue", which main-dex Hyperliquid categorically is not.
-        'is_hourly_funding': False,
+        # Kaufman's Efficiency Ratio needs a real multi-day price series. The only
+        # candidate source is candleSnapshot, whose windowing the Phase 5 handoff
+        # documents as "not characterizable" -- deterministic, but with no coherent
+        # rule, and load-bearing rather than a performance knob. Refused (None), not
+        # round 0's HYPERLIQUID_ASSUMED_EFFICIENCY_RATIO=0.5 constant, which passed
+        # or rejected all 233 candidates identically and was one of the five
+        # filters this fix round exists to repair.
+        'efficiency_ratio': None,
+        # Confirmed hourly settlement -- see HYPERLIQUID_FUNDING_IS_HOURLY above for
+        # the citation. A real, venue-wide measurement, not a per-symbol guess.
+        'is_hourly_funding': HYPERLIQUID_FUNDING_IS_HOURLY,
     }
 
 
@@ -282,8 +438,10 @@ def _hyperliquid_candidate(asset: dict, ctx: dict) -> dict:
 
 def _failing_filters(candidate: dict, filters: Filters) -> list:
     """Every one of the eight checks below, in FILTER_NAMES order. A candidate can
-    fail more than one; all of them are returned; report_by lists the candidate
-    under every filter it actually failed, not just the first."""
+    fail more than one; all of them are returned; rejected_by lists the candidate
+    under every filter it actually failed, not just the first. Only ever called
+    on a candidate that _missing_inputs() found nothing missing for -- every field
+    read below is guaranteed not None by the time screen() gets here."""
     failing = []
     if candidate['oi_usd'] < filters.min_oi_usd:
         failing.append('min_oi_usd')
@@ -304,6 +462,40 @@ def _failing_filters(candidate: dict, filters: Filters) -> list:
     return failing
 
 
+def _missing_inputs(candidate: dict, filters: Filters) -> list:
+    """Which of the eight filters are ACTIVE but cannot be evaluated because their
+    field on this candidate is None. Checked before _failing_filters(): a candidate
+    that cannot be evaluated against every active filter can be neither passed nor
+    rejected -- a partial judgement is not a judgement (see screen()).
+    exclude_hourly_funding is the one filter that is sometimes inactive; when
+    filters.exclude_hourly_funding is False, is_hourly_funding is never even
+    inspected, missing or not -- the same short-circuit _failing_filters() uses."""
+    missing = []
+    if candidate['oi_usd'] is None:
+        missing.append('min_oi_usd')
+    if candidate['history_days'] is None:
+        missing.append('min_history_days')
+    if candidate['funding_apr'] is None:
+        missing.append('max_abs_funding_apr')
+    if candidate['efficiency_ratio'] is None:
+        missing.append('min_efficiency_ratio')
+    if candidate['vol_usd_24h'] is None:
+        missing.append('min_vol_usd_24h')
+    if candidate['funding_sd'] is None:
+        missing.append('max_funding_sd')
+    if candidate['ann_vol_pct'] is None:
+        missing.append('max_ann_vol_pct')
+    if filters.exclude_hourly_funding and candidate['is_hourly_funding'] is None:
+        missing.append('exclude_hourly_funding')
+    return missing
+
+
+def _unscreenable_symbols(result: ScreenResult) -> set:
+    """Distinct candidates behind result.unscreenable_by -- one candidate can be
+    missing more than one filter's input and must still be counted once."""
+    return {symbol for symbols in result.unscreenable_by.values() for symbol in symbols}
+
+
 def screen(candidates: list, filters: Filters) -> ScreenResult:
     """
     Pure: makes no network call and touches no database. min_* thresholds are
@@ -311,23 +503,61 @@ def screen(candidates: list, filters: Filters) -> ScreenResult:
     inclusive the same way. exclude_hourly_funding is a switch, not a threshold:
     when True, a candidate with is_hourly_funding=True is rejected; when False,
     is_hourly_funding is never even inspected.
+
+    A candidate missing (None) the input for any ACTIVE filter is unscreenable
+    instead of passed or rejected -- checked first, and exclusive of both: a
+    candidate can be missing one input and also fail some other, fully-measured
+    filter, and it is still reported only as unscreenable, never additionally as
+    rejected, because a partial judgement is not a judgement.
     """
     passed = []
     rejected_by = {}
+    unscreenable_by = {}
     for candidate in candidates:
+        missing = _missing_inputs(candidate, filters)
+        if missing:
+            for name in missing:
+                unscreenable_by.setdefault(name, []).append(candidate['symbol'])
+            continue
         failing = _failing_filters(candidate, filters)
         if failing:
             for name in failing:
                 rejected_by.setdefault(name, []).append(candidate['symbol'])
         else:
             passed.append(candidate)
-    return ScreenResult(passed=passed, rejected_by=rejected_by, screened_count=len(candidates), filters=filters)
+    return ScreenResult(passed=passed, rejected_by=rejected_by, unscreenable_by=unscreenable_by,
+                         screened_count=len(candidates), filters=filters)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # write_draft() -- the only function in this module that touches the database
 # for anything but a read.
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _raise_if_unwritable(result: ScreenResult) -> None:
+    """Refuses before write_draft() touches the connection at all -- the same
+    precedent registry_seed.py's _check_no_storage_symbol_collisions() sets: a
+    correctness problem found before any statement runs is refused outright,
+    never resolved by writing partial or misleading data."""
+    if result.screened_count == 0:
+        raise UnscreenableRun(
+            'Refusing to write a draft: 0 candidates were screened this run, so '
+            f'none of the {len(FILTER_NAMES)} filters in screener_run.filters were '
+            'actually applied to anything.'
+        )
+    if not result.unscreenable_by:
+        return
+    symbols = _unscreenable_symbols(result)
+    per_filter = ', '.join(
+        f'{name} ({len(result.unscreenable_by[name])})'
+        for name in FILTER_NAMES if name in result.unscreenable_by
+    )
+    raise UnscreenableRun(
+        f'Refusing to write a draft: {len(symbols)} candidate(s) are unscreenable -- '
+        f'missing input for {per_filter}. A draft universe_version must never record '
+        'a threshold that was not actually applied to every candidate it claims to cover.'
+    )
+
 
 def write_draft(conn, result: ScreenResult, run_id: str) -> WriteDraftResult:
     """
@@ -337,6 +567,10 @@ def write_draft(conn, result: ScreenResult, run_id: str) -> WriteDraftResult:
     a half-written draft is worse than none, since a version can be read directly
     by id even before it is ever promoted to active.
 
+    Refuses outright (UnscreenableRun), before any statement runs, if any candidate
+    in `result` is unscreenable or if `result.screened_count` is 0 -- see
+    _raise_if_unwritable() and the module docstring's "Unscreenable" paragraph.
+
     Never inserts or updates `listing` or `instrument`: this function only ever
     SELECTs from `listing` (to find the id to attach a member to). A passing
     candidate with no existing listing is collected into unmatched_symbols and
@@ -344,9 +578,11 @@ def write_draft(conn, result: ScreenResult, run_id: str) -> WriteDraftResult:
     resolution that task 5.1b exists to do, and a wrong wire symbol fails as an
     empty backfill rather than an error. Because it never writes `listing`, it
     cannot reproduce the storage_symbol collision hole Task 3's review found in
-    registry_seed (that hole is in code that INSERTs/UPDATEs `listing`; there is
+    registry_seed (that hole is in code that inserts/updates `listing`; there is
     no such statement anywhere in this function).
     """
+    _raise_if_unwritable(result)
+
     cur = conn.cursor()
     try:
         cur.execute(
@@ -421,8 +657,11 @@ def _active_universe_symbols(conn) -> set:
 
 
 def _print_screen_report(result: ScreenResult) -> None:
-    print(f'\nscreened : {result.screened_count}')
-    print(f'passed   : {len(result.passed)}')
+    unscreenable = _unscreenable_symbols(result)
+    print(f'\nscreened     : {result.screened_count}')
+    print(f'passed       : {len(result.passed)}')
+    print(f'unscreenable : {len(unscreenable)}')
+
     print('\nrejected by filter:')
     any_rejections = False
     for name in FILTER_NAMES:
@@ -431,6 +670,16 @@ def _print_screen_report(result: ScreenResult) -> None:
             any_rejections = True
             print(f'  {name:<24s} {len(symbols):>4d}  {", ".join(symbols)}')
     if not any_rejections:
+        print('  (none)')
+
+    print('\nunscreenable by missing input:')
+    any_unscreenable = False
+    for name in FILTER_NAMES:
+        symbols = result.unscreenable_by.get(name, [])
+        if symbols:
+            any_unscreenable = True
+            print(f'  {name:<24s} {len(symbols):>4d}  {", ".join(symbols)}')
+    if not any_unscreenable:
         print('  (none)')
 
 
@@ -462,6 +711,13 @@ def main(argv=None) -> int:
     parser.add_argument('--write', action='store_true',
                          help='Write a draft universe_version. Ignored (dry-run wins) if --dry-run is also given.')
     parser.add_argument('--run-id', default=None, help='screener_run id (default: sr_<today>, e.g. sr_2026_09_07)')
+    parser.add_argument('--limit', type=int, default=None,
+                         help='Cap how many symbols EACH venue fetches. fetch_binance() now makes '
+                              'three extra per-symbol calls (openInterest, fundingRate, klines) per '
+                              'candidate, so a full sweep takes several minutes; --limit makes the '
+                              'whole path testable quickly. Never combine with --write in a real run: '
+                              'a draft written from a truncated candidate set would misrepresent which '
+                              'symbols were actually considered.')
     args = parser.parse_args(argv)
 
     run_id = args.run_id or _default_run_id()
@@ -472,12 +728,13 @@ def main(argv=None) -> int:
         print('WARNING: both --write and --dry-run given; --dry-run wins, nothing will be written.', file=sys.stderr)
         write = False
 
-    print('Fetching Binance candidates (exchangeInfo, ticker/24hr, premiumIndex)...')
-    binance = fetch_binance()
+    print('Fetching Binance candidates (exchangeInfo, ticker/24hr, premiumIndex, fundingInfo, '
+          'then per-symbol openInterest/fundingRate/klines)...')
+    binance = fetch_binance(limit=args.limit)
     print(f'  {len(binance)} Binance USDT-M perpetual candidates')
 
     print('Fetching Hyperliquid candidates (metaAndAssetCtxs, main dex)...')
-    hyperliquid = fetch_hyperliquid()
+    hyperliquid = fetch_hyperliquid(limit=args.limit)
     print(f'  {len(hyperliquid)} Hyperliquid candidates')
 
     result = screen(binance + hyperliquid, filters)
