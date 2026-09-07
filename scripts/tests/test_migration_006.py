@@ -2,59 +2,13 @@
 Applies 006-instrument-registry.sql to a throwaway database inside the running
 TimescaleDB container and asserts each constraint refuses the state it exists to
 refuse. A constraint with no test that violates it is an assertion, not a constraint.
-"""
-import os
-import pathlib
-import subprocess
-import uuid
 
+scratch_db and clean live in conftest.py, shared with test_registry_seed.py.
+"""
 import psycopg2
 import pytest
 
-MIGRATION = pathlib.Path(__file__).resolve().parents[2] / 'docker' / 'init-scripts' / '006-instrument-registry.sql'
-
-# No default DSN, ever -- the real password is a 20-character secret in
-# docker/.env (TIMESCALEDB_PASSWORD), which is git-ignored precisely so it is never
-# committed. A hardcoded fallback here would be a second place for that password to
-# leak from. Build the DSN in your shell instead:
-#   export REGISTRY_ADMIN_DSN="postgresql://trading:$(grep -E '^TIMESCALEDB_PASSWORD=' docker/.env | cut -d= -f2-)@localhost:5432/trading_data"
-ADMIN_DSN = os.environ.get('REGISTRY_ADMIN_DSN')
-if not ADMIN_DSN:
-    pytest.skip(
-        "REGISTRY_ADMIN_DSN is not set -- there is no default. Construct it from the "
-        "real password in docker/.env (TIMESCALEDB_PASSWORD), e.g.:\n"
-        "  export REGISTRY_ADMIN_DSN=\"postgresql://trading:"
-        "$(grep -E '^TIMESCALEDB_PASSWORD=' docker/.env | cut -d= -f2-)"
-        "@localhost:5432/trading_data\"",
-        allow_module_level=True,
-    )
-
-
-@pytest.fixture(scope='module')
-def scratch_db():
-    """A fresh database per test module. Never touches trading_data's own tables."""
-    name = f'registry_test_{uuid.uuid4().hex[:12]}'
-    admin = psycopg2.connect(ADMIN_DSN)
-    admin.autocommit = True
-    with admin.cursor() as cur:
-        cur.execute(f'CREATE DATABASE {name}')
-    dsn = ADMIN_DSN.rsplit('/', 1)[0] + '/' + name
-    conn = psycopg2.connect(dsn)
-    conn.autocommit = True
-    with conn.cursor() as cur:
-        cur.execute(MIGRATION.read_text())
-    yield conn
-    conn.close()
-    with admin.cursor() as cur:
-        cur.execute(f'DROP DATABASE {name}')
-    admin.close()
-
-
-@pytest.fixture
-def clean(scratch_db):
-    with scratch_db.cursor() as cur:
-        cur.execute('TRUNCATE universe_member, universe_version, screener_run, listing, instrument RESTART IDENTITY CASCADE')
-    return scratch_db
+from conftest import MIGRATION
 
 
 def _instrument(conn, underlying='BTC', family='crypto'):
