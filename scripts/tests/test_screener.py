@@ -59,6 +59,21 @@ ann_vol_pct are sliced from their own, independent window constants (built so th
 two windows give provably different answers, so re-merging the constants in either
 direction fails it), and a test proving funding_apr's annualisation now honours
 is_hourly_funding the same way funding_sd's already did.
+
+Fix round 3 fixes the defect it flagged at the end of round 2 (fetch_binance()
+silently excluding every Binance TRADIFI_PERPETUAL listing -- every equity/
+commodity/index listing in the seeded universe) and then generalises it: a new
+outcome, unevaluated, for an active-universe listing that never became a
+candidate at all, distinct from rejected and from unscreenable. New tests:
+one proving a TRADIFI_PERPETUAL symbol is now admitted by fetch_binance() (built
+alongside a PERPETUAL and a non-TRADING symbol in the SAME fixture, so it cannot
+pass under a filter that accepts everything or one that still excludes
+TRADIFI_PERPETUAL); a pure test of _unevaluated_symbols() proving an
+active-universe symbol absent from the candidate list is reported as
+unevaluated and appears in none of passed/rejected_by/unscreenable_by; a
+disjointness test with one candidate in each of the four outcomes; and a
+write_draft() test proving it refuses, naming the listing, while one is
+unevaluated -- the same shape as the pre-existing unscreenable refusal.
 """
 import json
 import math
@@ -102,6 +117,11 @@ def _candidate(symbol, **overrides):
         'ann_vol_pct': 60.0,
         'efficiency_ratio': 0.45,
         'is_hourly_funding': False,
+        # Fix round 3: never read by screen() itself (see FILTER_NAMES), but part
+        # of the candidate dict contract now that fetch_binance()/
+        # fetch_hyperliquid() both always set it -- kept here too so
+        # set(c) == set(BASELINE) in the fetch-parsing tests stays meaningful.
+        'contract_type': 'PERPETUAL',
     }
     base.update(overrides)
     return base
@@ -371,6 +391,57 @@ def test_screened_count_includes_unscreenable_candidates():
     result = screener.screen([BASELINE, NO_OI], FILTERS)
     assert result.screened_count == 2
     assert len(result.passed) == 1
+
+
+# ── Fix round 3: unevaluated -- a fourth outcome, but not one screen() itself
+# produces. It describes an active-universe listing that never reached screen()
+# as a candidate at all, so _unevaluated_symbols() is tested directly here
+# against a hand-built active_symbols set, not via a live fetch. ────────────
+
+def test_an_active_universe_listing_never_fetched_is_reported_as_unevaluated():
+    """'ZZZGHOST' is in the (hand-built) active universe but was never in the
+    list screen() was given -- not rejected, not unscreenable, simply absent.
+    Asserted against all four sets, per this round's own fixture-degeneracy
+    rule, so a future edit cannot quietly reclassify it into one of the other
+    three instead of leaving it as unevaluated."""
+    result = screener.screen([BASELINE, LOW_OI, NO_OI], FILTERS)
+    active_symbols = {BASELINE['symbol'], LOW_OI['symbol'], NO_OI['symbol'], 'ZZZGHOST'}
+
+    unevaluated = screener._unevaluated_symbols(result, active_symbols)
+
+    assert unevaluated == {'ZZZGHOST'}
+    assert 'ZZZGHOST' not in {c['symbol'] for c in result.passed}
+    assert 'ZZZGHOST' not in {s for syms in result.rejected_by.values() for s in syms}
+    assert 'ZZZGHOST' not in {s for syms in result.unscreenable_by.values() for s in syms}
+
+
+def test_passed_rejected_unscreenable_and_unevaluated_are_pairwise_disjoint():
+    """The three outcomes screen() itself produces, plus unevaluated, must never
+    overlap -- a symbol counted in one must never also appear in another, or
+    'screened' stops meaning what it claims to. One candidate per outcome,
+    non-degenerate: if any two of the four sets were computed identically (e.g.
+    unevaluated wrongly including a passed or rejected symbol), this fails."""
+    passing = _candidate('ZZZPASS')
+    rejected = _candidate('ZZZREJECT', oi_usd=1)
+    unscreenable = _candidate('ZZZUNSCREENABLE', oi_usd=None)
+    result = screener.screen([passing, rejected, unscreenable], FILTERS)
+    active_symbols = {'ZZZPASS', 'ZZZREJECT', 'ZZZUNSCREENABLE', 'ZZZUNEVALUATED'}
+
+    unevaluated = screener._unevaluated_symbols(result, active_symbols)
+
+    passed_symbols = {c['symbol'] for c in result.passed}
+    rejected_symbols = {s for syms in result.rejected_by.values() for s in syms}
+    unscreenable_symbols = {s for syms in result.unscreenable_by.values() for s in syms}
+
+    assert passed_symbols == {'ZZZPASS'}
+    assert rejected_symbols == {'ZZZREJECT'}
+    assert unscreenable_symbols == {'ZZZUNSCREENABLE'}
+    assert unevaluated == {'ZZZUNEVALUATED'}
+
+    all_sets = [passed_symbols, rejected_symbols, unscreenable_symbols, unevaluated]
+    for i in range(len(all_sets)):
+        for j in range(i + 1, len(all_sets)):
+            assert all_sets[i].isdisjoint(all_sets[j]), (all_sets[i], all_sets[j])
 
 
 # ── Fix round 1: the two new pure computations, each checked against a
@@ -734,6 +805,79 @@ def test_fetch_binance_percent_encodes_non_ascii_symbols_in_per_symbol_urls(monk
     assert c['symbol'] == exotic_symbol
 
 
+def test_fetch_binance_includes_tradifi_perpetual_contracts(monkeypatch):
+    """Fix round 3's own defect: fetch_binance() accepted only
+    contractType == 'PERPETUAL', silently excluding every Binance
+    TRADIFI_PERPETUAL listing (tokenised equities/commodities/indices, e.g.
+    AAPLUSDT) -- every equity/commodity/index listing in the seeded universe is
+    one of these. Non-degenerate fixture, per this round's own rule: alongside
+    the TRADIFI_PERPETUAL symbol (AAPLUSDT, must now be admitted) it also carries
+    an ordinary PERPETUAL symbol (BTCUSDT, must still be admitted) and a
+    TRADIFI_PERPETUAL symbol that is NOT status='TRADING' (MSFTUSDT, must still
+    be excluded) -- a fixture with only the TRADIFI row would pass under a
+    filter that accepts everything, and one that dropped the status check while
+    adding the new contract type would wrongly admit MSFTUSDT. MSFTUSDT's
+    per-symbol URLs are deliberately absent from `responses`, so wrongly
+    fetching it KeyErrors here instead of silently passing (the same trick
+    test_fetch_binance_limit_caps_which_symbols_get_the_expensive_per_symbol_calls
+    already uses)."""
+    exchange_info = {'symbols': [
+        {'symbol': 'BTCUSDT', 'contractType': 'PERPETUAL', 'status': 'TRADING',
+         'quoteAsset': 'USDT', 'onboardDate': 1567965300000},
+        {'symbol': 'AAPLUSDT', 'contractType': 'TRADIFI_PERPETUAL', 'status': 'TRADING',
+         'quoteAsset': 'USDT', 'onboardDate': 1786320087535},
+        {'symbol': 'MSFTUSDT', 'contractType': 'TRADIFI_PERPETUAL', 'status': 'BREAK',
+         'quoteAsset': 'USDT', 'onboardDate': 1786320087535},
+    ]}
+    tickers = [
+        {'symbol': 'BTCUSDT', 'highPrice': '51000', 'lowPrice': '49000',
+         'lastPrice': '50500', 'openPrice': '49500', 'quoteVolume': '50000000'},
+        {'symbol': 'AAPLUSDT', 'highPrice': '330', 'lowPrice': '300',
+         'lastPrice': '320', 'openPrice': '310', 'quoteVolume': '20000000'},
+    ]
+    premiums = [
+        {'symbol': 'BTCUSDT', 'lastFundingRate': '0.0001', 'markPrice': '50600'},
+        {'symbol': 'AAPLUSDT', 'lastFundingRate': '0.0001', 'markPrice': '320'},
+    ]
+    responses = {
+        f'{screener.BINANCE_BASE_URL}/fapi/v1/exchangeInfo': exchange_info,
+        f'{screener.BINANCE_BASE_URL}/fapi/v1/ticker/24hr': tickers,
+        f'{screener.BINANCE_BASE_URL}/fapi/v1/premiumIndex': premiums,
+        f'{screener.BINANCE_BASE_URL}/fapi/v1/fundingInfo': [],
+        f'{screener.BINANCE_BASE_URL}/fapi/v1/openInterest?symbol=BTCUSDT':
+            {'symbol': 'BTCUSDT', 'openInterest': '1000', 'time': 1},
+        f'{screener.BINANCE_BASE_URL}/fapi/v1/openInterest?symbol=AAPLUSDT':
+            {'symbol': 'AAPLUSDT', 'openInterest': '500', 'time': 1},
+        (f'{screener.BINANCE_BASE_URL}/fapi/v1/fundingRate?symbol=BTCUSDT'
+         f'&limit={screener.BINANCE_FUNDING_HISTORY_LIMIT}'):
+            [{'symbol': 'BTCUSDT', 'fundingTime': 1, 'fundingRate': '0.0001'}],
+        (f'{screener.BINANCE_BASE_URL}/fapi/v1/fundingRate?symbol=AAPLUSDT'
+         f'&limit={screener.BINANCE_FUNDING_HISTORY_LIMIT}'):
+            [{'symbol': 'AAPLUSDT', 'fundingTime': 1, 'fundingRate': '0.0001'}],
+        (f'{screener.BINANCE_BASE_URL}/fapi/v1/klines?symbol=BTCUSDT'
+         f'&interval=1d&limit={screener.BINANCE_KLINES_LIMIT}'):
+            [[0, '100', '105', '95', '100', '0', 0, '0', 0, '0', '0', '0'],
+             [0, '100', '112', '99', '110', '0', 0, '0', 0, '0', '0', '0']],
+        (f'{screener.BINANCE_BASE_URL}/fapi/v1/klines?symbol=AAPLUSDT'
+         f'&interval=1d&limit={screener.BINANCE_KLINES_LIMIT}'):
+            [[0, '300', '305', '295', '300', '0', 0, '0', 0, '0', '0', '0'],
+             [0, '300', '312', '299', '310', '0', 0, '0', 0, '0', '0', '0']],
+        # Deliberately NO entries for MSFTUSDT's per-symbol URLs.
+    }
+
+    def _fake_urlopen(req, timeout=None):
+        return _FakeHTTPResponse(responses[req.full_url])
+
+    monkeypatch.setattr(screener.urllib.request, 'urlopen', _fake_urlopen)
+    monkeypatch.setattr(screener.time, 'sleep', lambda s: None)
+
+    candidates = screener.fetch_binance()
+
+    assert {c['symbol'] for c in candidates} == {'BTCUSDT', 'AAPLUSDT'}
+    contract_type_by_symbol = {c['symbol']: c['contract_type'] for c in candidates}
+    assert contract_type_by_symbol == {'BTCUSDT': 'PERPETUAL', 'AAPLUSDT': 'TRADIFI_PERPETUAL'}
+
+
 def test_fetch_hyperliquid_parses_a_minimal_canned_response_into_a_well_formed_candidate(monkeypatch):
     payload = [
         {'universe': [{'name': 'BTC', 'szDecimals': 5, 'maxLeverage': 40}]},
@@ -765,6 +909,9 @@ def test_fetch_hyperliquid_parses_a_minimal_canned_response_into_a_well_formed_c
     # Confirmed hourly settlement, official docs (see screener.py's module
     # docstring for the citation) -- a real measurement, not a placeholder.
     assert c['is_hourly_funding'] is True
+    # Fix round 3: a cited, venue-wide fact (main dex lists only standard linear
+    # crypto perpetuals), not a per-candidate guess -- see _hyperliquid_candidate().
+    assert c['contract_type'] == 'PERPETUAL'
 
 
 def test_fetch_hyperliquid_limit_caps_how_many_candidates_are_returned(monkeypatch):
@@ -954,3 +1101,44 @@ def test_write_draft_raises_when_zero_candidates_were_screened(clean):
     with clean.cursor() as cur:
         cur.execute('SELECT count(*) FROM screener_run')
         assert cur.fetchone()[0] == 0
+
+
+# ── Fix round 3: the general guard -- write_draft() refuses outright, before any
+# write statement, while any active-universe listing (for SCREENED_VENUES) was
+# never evaluated at all. Same shape as the unscreenable guard above, but a
+# genuinely different condition: no candidate here is unscreenable, so the
+# pre-existing guard cannot be what fires. ────────────────────────────────
+
+def test_write_draft_raises_when_an_active_universe_listing_is_unevaluated(clean):
+    """'ZZZBTCUSDT' is seeded into an ACTIVE universe_version/universe_member
+    (venue='binance', one of SCREENED_VENUES) but the run's own candidate list
+    only ever contains 'ZZZOTHER' -- a passing, fully-measured candidate, so the
+    pre-existing unscreenable guard has nothing to fire on. Only the new
+    unevaluated guard can raise here."""
+    btc = _instrument(clean, 'ZZZBTC')
+    listing_id = _listing(clean, btc, 'ZZZBTCUSDT')
+    with clean.cursor() as cur:
+        cur.execute("INSERT INTO universe_version (status) VALUES ('active') RETURNING id")
+        version_id = cur.fetchone()[0]
+        cur.execute(
+            'INSERT INTO universe_member (version_id, listing_id, interval, tier, bar_count) '
+            'VALUES (%s, %s, %s, %s, %s)',
+            (version_id, listing_id, '4h', 'C', 0),
+        )
+
+    result = _screen_result_for(['ZZZOTHER'])
+    assert result.unscreenable_by == {}  # isolates the new guard from the old one
+
+    with pytest.raises(screener.UnscreenableRun) as exc_info:
+        screener.write_draft(clean, result, 'sr_test_unevaluated')
+
+    message = str(exc_info.value)
+    assert 'ZZZBTCUSDT' in message
+    assert '1' in message
+    with clean.cursor() as cur:
+        cur.execute('SELECT count(*) FROM screener_run')
+        assert cur.fetchone()[0] == 0
+        # Only the one pre-existing active version (this test's own fixture) --
+        # no second, draft version was written by the failed call.
+        cur.execute('SELECT count(*) FROM universe_version')
+        assert cur.fetchone()[0] == 1

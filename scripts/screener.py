@@ -26,9 +26,19 @@ and all screen() ever reads):
     efficiency_ratio   float|None   0..1 trend-efficiency measure
     is_hourly_funding  bool|None    True if funding settles on an interval that is
                                        anomalously short for a standard perpetual
+    contract_type      str          Binance's raw exchangeInfo contractType
+                                       ('PERPETUAL' | 'TRADIFI_PERPETUAL', fix
+                                       round 3) or the constant 'PERPETUAL' for
+                                       every Hyperliquid main-dex candidate (see
+                                       fetch_hyperliquid()). Never read by
+                                       screen() -- carried through so a reader of
+                                       the output can tell a tokenised-equity/
+                                       commodity/index perpetual from an ordinary
+                                       crypto one.
 
-None on any field other than symbol/venue/vol_usd_24h means "not measured for
-this candidate" -- see "Unscreenable", below. It is never a guessed number.
+None on any field other than symbol/venue/vol_usd_24h/contract_type means "not
+measured for this candidate" -- see "Unscreenable", below. It is never a
+guessed number.
 
 Endpoint scope (fix round 1, verified live 2026-09-08): fetch_binance() now makes
 three bulk calls (exchangeInfo, ticker/24hr, premiumIndex), a fourth bulk call
@@ -75,6 +85,52 @@ task-5-report.md's "Fix round 2" section for the full accounting, including why
 the number was chosen for stated statistical reasons rather than tuned to
 reproduce any particular pass count.
 
+Fix round 3 (verified live 2026-09-08): fetch_binance()'s exchangeInfo filter
+accepted only contractType == 'PERPETUAL', silently excluding every Binance
+TRADIFI_PERPETUAL listing -- the tokenised equity/commodity/index perpetuals
+(AAPLUSDT, TSLAUSDT, SPYUSDT, XAUUSDT, and 186 more TRADING+USDT contracts live
+on the venue today, verified live). Every equity, commodity and index listing in
+the seeded universe is one of these; the exclusion was total, not partial, and
+invisible to every filter report because an excluded candidate never reaches
+screen() at all -- it is not rejected, not unscreenable, simply never looked at.
+Fixed by accepting both contractType values (BINANCE_ACCEPTED_CONTRACT_TYPES
+below, status == 'TRADING' still required); the raw contractType is now also
+carried onto the candidate as contract_type so a reader of the output can tell
+the two apart.
+
+Checked live rather than assumed, per this round's own dispatch: the bulk
+(ticker/24hr, premiumIndex, fundingInfo) and per-symbol (openInterest,
+fundingRate, klines) endpoints all return the same shape for TRADIFI_PERPETUAL
+symbols as for ordinary PERPETUAL ones, including for a same-day-onboarded
+symbol (HK0992USDT: 1 kline, 21 funding records at check time, no error) -- the
+existing len(closes) < 2 / len(rates) < 2 None-guards already handle that
+short-history case correctly with no change needed. TRADIFI klines do NOT gap or
+flatten on non-trading days: a 30-day inspection of XAUUSDT/TSLAUSDT/AAPLUSDT
+daily bars found real, non-flat OHLC movement on every single calendar day
+including weekends -- weekend volume is real but consistently thinner (mean
+weekday vs. mean weekend quote-volume ratio: XAUUSDT 8.9x, TSLAUSDT 9.3x,
+AAPLUSDT 7.4x), never zero, never frozen. This is the same "continuous, merely
+thin" shape the Phase 5 handoff already documented for Hyperliquid's HIP-3
+tokenised assets, not a frozen real-world cash-market close. So ann_vol_pct/
+efficiency_ratio computed from TRADIFI klines are left here as real, measured
+values, not forced to None -- live evidence gave no reason to trust them less
+than any other candidate's.
+
+Found, not fixed -- out of this round's dispatched scope, flagged here the same
+way round 1 flagged funding_apr's hourly gap before round 2 fixed it:
+is_hourly_funding's periods_per_year (see _binance_candidate()) is a binary --
+24*365 if hourly, else 3*365 (i.e. assumed 8h) -- that no longer matches live
+reality for most candidates. fundingInfo today lists an explicit interval for
+EVERY TRADING+USDT contract on the venue (0 absences observed, TRADIFI and
+ordinary alike -- the "absent means default 8h" branch is live-dormant today,
+not dead: still the documented fallback, so it stays). Of those real intervals:
+24 of 190 TRADIFI_PERPETUAL contracts AND 417 of 528 ordinary PERPETUAL
+contracts settle every 4 hours, not 1 or 8 -- collapsed into the "not hourly"
+branch, this understates their annualised funding_apr/funding_sd by 2x. This
+predates and is independent of the TRADIFI fix above -- it already affected the
+majority of plain crypto candidates before this round touched anything -- so it
+is reported here rather than fixed as a drive-by.
+
 Unscreenable: screen() now has a third outcome besides passed and rejected. A
 candidate whose field for some ACTIVE filter is None cannot be judged against
 that filter, and a partial judgement is not a judgement -- so it is judged
@@ -84,8 +140,32 @@ neither passed nor rejected_by. exclude_hourly_funding is the one filter that is
 sometimes inactive; a None is_hourly_funding never makes a candidate unscreenable
 while exclude_hourly_funding is False, the same short-circuit _failing_filters()
 itself already uses for that switch. write_draft() refuses to run at all -- before
-touching the connection -- while any candidate is unscreenable, or while the run
-screened zero candidates: see UnscreenableRun.
+any WRITE statement -- while any candidate is unscreenable, while the run
+screened zero candidates, or while any active-universe listing went unevaluated
+(a different condition entirely, about candidates that never existed for
+screen() to classify at all -- see "Unevaluated", directly below): see
+UnscreenableRun.
+
+Unevaluated (fix round 3): a fourth outcome, but not one screen() itself
+produces -- it describes a listing that never reached screen() as a candidate
+at all, so it cannot appear in passed, rejected_by, or unscreenable_by no matter
+how those are defined. contractType != 'PERPETUAL' silently excluding every
+Binance TRADIFI_PERPETUAL listing (see "Fix round 3" above) was one concrete way
+this happened; the general form -- comparing the active universe against what
+actually got fetched, rather than trusting a fetch filter to have returned
+everything it should have -- catches the next one too, whatever shape it takes
+(a new contract type, a delisted symbol, a venue rename), without being told
+about it individually. _unevaluated_symbols() computes it: the active-universe
+symbols for SCREENED_VENUES (the venues this module's main() always fetches --
+not Yahoo, which no fetch here has ever covered, a disclosed and separate scope
+gap) minus every symbol screen() actually classified. write_draft() refuses
+outright, before any write statement, while this set is non-empty -- the same
+precedent as the unscreenable guard, and deliberately not softened for the two
+conditions already known to make it non-empty today (233 unscreenable
+Hyperliquid candidates already block --write regardless; the 19 XYZ:* HIP-3
+sub-dex listings, a pre-existing and separately disclosed fetch_hyperliquid()
+scope gap, sit on a covered venue and so are correctly "unevaluated" too, not
+exempted just because that particular gap is already documented elsewhere).
 
 write_draft() never inserts or updates `listing` or `instrument`: a passing
 candidate whose storage_symbol has no existing listing is reported, not created --
@@ -160,6 +240,15 @@ EFFICIENCY_RATIO_WINDOW_DAYS = 30
 # three, unchanged from fix round 1.
 BINANCE_KLINES_LIMIT = max(CORRELATION_WINDOW_DAYS, EFFICIENCY_RATIO_WINDOW_DAYS)
 
+# Binance lists two contract types shaped like a USDT-margined perpetual:
+# 'PERPETUAL' (crypto) and 'TRADIFI_PERPETUAL' (tokenised equities/commodities/
+# indices -- AAPLUSDT, TSLAUSDT, SPYUSDT, XAUUSDT, and 186 more live on the venue
+# today, verified 2026-09-08). Fix round 3: fetch_binance() accepted only the
+# first for two rounds, silently excluding the second in its entirety -- every
+# equity/commodity/index listing in the seeded universe is one of these. See the
+# module docstring's "Fix round 3" paragraph.
+BINANCE_ACCEPTED_CONTRACT_TYPES = ('PERPETUAL', 'TRADIFI_PERPETUAL')
+
 HYPERLIQUID_URL = 'https://api.hyperliquid.xyz/info'
 # Confirmed against Hyperliquid's own docs (fetched 2026-09-08):
 # https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding --
@@ -188,6 +277,14 @@ DRAFT_INTERVALS = ('4h', '1d')
 # Real tier/bar_count come from the Phase 5 coverage report (see registry_seed.py).
 DRAFT_MEMBER_TIER = 'C'
 DRAFT_MEMBER_BAR_COUNT = 0
+
+# The two venues main() unconditionally fetches every run -- there is no flag to
+# screen only one. Fix round 3's general guard (see _unevaluated_symbols() and
+# the module docstring's "Unevaluated" paragraph) compares the active universe
+# against what was actually evaluated, scoped to these venues: a Yahoo listing
+# (no fetch in this module has ever covered that venue, a disclosed and separate
+# scope gap) is out of scope entirely, not "unevaluated" in this guard's sense.
+SCREENED_VENUES = ('binance', 'hyperliquid')
 
 
 @dataclass(frozen=True)
@@ -273,6 +370,12 @@ def fetch_binance(limit: int | None = None) -> list:
     # this lists ONLY symbols with a non-default fundingIntervalHours. A symbol
     # absent here is on the platform default (8h, i.e. NOT hourly) -- that is a
     # documented venue semantic, not a placeholder, so absence maps to False below.
+    # Fix round 3, verified live: every TRADING+USDT symbol on the venue today,
+    # TRADIFI_PERPETUAL and ordinary PERPETUAL alike, is actually present here (0
+    # absences observed) -- this branch is live-dormant, not dead: it is still the
+    # documented fallback if that ever changes, so it stays. See the module
+    # docstring's "Fix round 3" paragraph for what the real, present intervals
+    # turned out to be and why that is a separate, unfixed finding.
     funding_info = _http_get_json(f'{BINANCE_BASE_URL}/fapi/v1/fundingInfo')
     time.sleep(BINANCE_SLEEP_S)
 
@@ -283,8 +386,8 @@ def fetch_binance(limit: int | None = None) -> list:
     now_ms = time.time() * 1000.0
     to_fetch = []
     for s in exchange_info.get('symbols', []):
-        if (s.get('contractType') != 'PERPETUAL' or s.get('status') != 'TRADING'
-                or s.get('quoteAsset') != 'USDT'):
+        if (s.get('contractType') not in BINANCE_ACCEPTED_CONTRACT_TYPES
+                or s.get('status') != 'TRADING' or s.get('quoteAsset') != 'USDT'):
             continue
         ticker = ticker_by_symbol.get(s['symbol'])
         premium = premium_by_symbol.get(s['symbol'])
@@ -400,6 +503,15 @@ def _binance_candidate(symbol_info: dict, ticker: dict, premium: dict, now_ms: f
     oi_usd = float(oi_qty) * mark_price if oi_qty is not None else None
 
     funding_rates = [float(r['fundingRate']) for r in (funding_history_raw or [])]
+    # Fix round 3 (found, not fixed -- see the module docstring's "Fix round 3"
+    # paragraph for the live distribution behind this): this is still a binary --
+    # hourly (24 periods/year) or else the 8h platform default (3/year) -- even
+    # though fundingInfo's real fundingIntervalHours is neither for most live
+    # symbols today (4h is now the common case, both TRADIFI and ordinary
+    # PERPETUAL). funding_interval_hours itself is available right here and
+    # unused for anything but the ==1 comparison above; using it directly
+    # (24 / actual_hours * 365) would fix this properly, but that is a bigger,
+    # unscoped change to a filter this round was not dispatched to touch.
     periods_per_year = 24 * 365 if is_hourly_funding else 3 * 365
     funding_sd = _annualised_funding_sd(funding_rates, periods_per_year)
 
@@ -427,6 +539,12 @@ def _binance_candidate(symbol_info: dict, ticker: dict, premium: dict, now_ms: f
         'ann_vol_pct': ann_vol_pct,
         'efficiency_ratio': efficiency_ratio,
         'is_hourly_funding': is_hourly_funding,
+        # Fix round 3: the raw exchangeInfo contract type, now that both
+        # 'PERPETUAL' and 'TRADIFI_PERPETUAL' are accepted (see
+        # BINANCE_ACCEPTED_CONTRACT_TYPES) -- carried through so a reader of the
+        # output, or a future filter, can tell them apart. Never read by
+        # screen() itself.
+        'contract_type': symbol_info['contractType'],
     }
 
 
@@ -493,6 +611,14 @@ def _hyperliquid_candidate(asset: dict, ctx: dict) -> dict:
         # Confirmed hourly settlement -- see HYPERLIQUID_FUNDING_IS_HOURLY above for
         # the citation. A real, venue-wide measurement, not a per-symbol guess.
         'is_hourly_funding': HYPERLIQUID_FUNDING_IS_HOURLY,
+        # Fix round 3: a cited, venue-wide fact, not a per-candidate guess or a
+        # live fetch -- same category as HYPERLIQUID_FUNDING_IS_HOURLY above. This
+        # fetch is main-dex only (see this function's own docstring), and
+        # Hyperliquid's main dex lists nothing but standard linear crypto
+        # perpetuals; no contract-type field exists on this endpoint to read
+        # instead. A TRADIFI-shaped contract on this venue, if one existed, would
+        # live on a HIP-3 sub-dex, already out of this fetch's scope entirely.
+        'contract_type': 'PERPETUAL',
     }
 
 
@@ -561,6 +687,38 @@ def _unscreenable_symbols(result: ScreenResult) -> set:
     return {symbol for symbols in result.unscreenable_by.values() for symbol in symbols}
 
 
+def _evaluated_symbols(result: ScreenResult) -> set:
+    """Fix round 3: every symbol screen() actually classified, across all three
+    of its outcomes. screen() partitions each input candidate into exactly one
+    of passed/rejected_by/unscreenable_by (see screen()'s own docstring), so this
+    union already excludes overlap by construction -- pinned directly by
+    test_passed_rejected_unscreenable_and_unevaluated_are_pairwise_disjoint
+    rather than re-asserted here. This is the population _unevaluated_symbols()
+    below is defined as falling OUTSIDE of; it is not a fourth bucket screen()
+    itself produces."""
+    evaluated = {c['symbol'] for c in result.passed}
+    for symbols in result.rejected_by.values():
+        evaluated.update(symbols)
+    for symbols in result.unscreenable_by.values():
+        evaluated.update(symbols)
+    return evaluated
+
+
+def _unevaluated_symbols(result: ScreenResult, active_symbols: set) -> set:
+    """Fix round 3's general guard: active-universe listings (`active_symbols`,
+    scoped by the caller to SCREENED_VENUES) that never appeared as a candidate
+    at all -- the fourth, worse outcome, distinct from both rejected (screen()
+    saw it and a threshold failed) and unscreenable (screen() saw it but a
+    required input was missing). contractType != 'PERPETUAL' silently excluding
+    every Binance TRADIFI_PERPETUAL listing was one concrete way this happened
+    (see BINANCE_ACCEPTED_CONTRACT_TYPES); comparing against the active universe
+    itself, rather than against one specific filter condition, catches the next
+    one too -- a new contract type, a delisted symbol, a venue rename -- without
+    being told about it individually. See the module docstring's "Unevaluated"
+    paragraph."""
+    return active_symbols - _evaluated_symbols(result)
+
+
 def screen(candidates: list, filters: Filters) -> ScreenResult:
     """
     Pure: makes no network call and touches no database. min_* thresholds are
@@ -599,29 +757,40 @@ def screen(candidates: list, filters: Filters) -> ScreenResult:
 # for anything but a read.
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _raise_if_unwritable(result: ScreenResult) -> None:
-    """Refuses before write_draft() touches the connection at all -- the same
+def _raise_if_unwritable(result: ScreenResult, unevaluated: set) -> None:
+    """Refuses before write_draft() runs its first WRITE statement -- the same
     precedent registry_seed.py's _check_no_storage_symbol_collisions() sets: a
     correctness problem found before any statement runs is refused outright,
-    never resolved by writing partial or misleading data."""
+    never resolved by writing partial or misleading data. (write_draft() does run
+    one read before this -- against active_universe, to compute `unevaluated` --
+    the same "a read is fine, a write is not" allowance the rest of write_draft()
+    already relies on for its own `listing` lookup.)"""
     if result.screened_count == 0:
         raise UnscreenableRun(
             'Refusing to write a draft: 0 candidates were screened this run, so '
             f'none of the {len(FILTER_NAMES)} filters in screener_run.filters were '
             'actually applied to anything.'
         )
-    if not result.unscreenable_by:
-        return
-    symbols = _unscreenable_symbols(result)
-    per_filter = ', '.join(
-        f'{name} ({len(result.unscreenable_by[name])})'
-        for name in FILTER_NAMES if name in result.unscreenable_by
-    )
-    raise UnscreenableRun(
-        f'Refusing to write a draft: {len(symbols)} candidate(s) are unscreenable -- '
-        f'missing input for {per_filter}. A draft universe_version must never record '
-        'a threshold that was not actually applied to every candidate it claims to cover.'
-    )
+    if result.unscreenable_by:
+        symbols = _unscreenable_symbols(result)
+        per_filter = ', '.join(
+            f'{name} ({len(result.unscreenable_by[name])})'
+            for name in FILTER_NAMES if name in result.unscreenable_by
+        )
+        raise UnscreenableRun(
+            f'Refusing to write a draft: {len(symbols)} candidate(s) are unscreenable -- '
+            f'missing input for {per_filter}. A draft universe_version must never record '
+            'a threshold that was not actually applied to every candidate it claims to cover.'
+        )
+    if unevaluated:
+        raise UnscreenableRun(
+            f'Refusing to write a draft: {len(unevaluated)} active-universe listing(s) were '
+            'never evaluated at all this run -- absent from every fetched candidate, not '
+            'rejected by any filter and not unscreenable for a missing input (three '
+            'different outcomes; this is a fourth): ' + ', '.join(sorted(unevaluated)) + '. '
+            'A draft universe_version must never silently drop a listing that this run '
+            'never even looked at.'
+        )
 
 
 def write_draft(conn, result: ScreenResult, run_id: str) -> WriteDraftResult:
@@ -632,9 +801,11 @@ def write_draft(conn, result: ScreenResult, run_id: str) -> WriteDraftResult:
     a half-written draft is worse than none, since a version can be read directly
     by id even before it is ever promoted to active.
 
-    Refuses outright (UnscreenableRun), before any statement runs, if any candidate
-    in `result` is unscreenable or if `result.screened_count` is 0 -- see
-    _raise_if_unwritable() and the module docstring's "Unscreenable" paragraph.
+    Refuses outright (UnscreenableRun), before any WRITE statement runs, if any
+    candidate in `result` is unscreenable, if `result.screened_count` is 0, or if
+    any active-universe listing (for SCREENED_VENUES) was never evaluated at all
+    this run -- see _raise_if_unwritable(), _unevaluated_symbols(), and the
+    module docstring's "Unscreenable"/"Unevaluated" paragraphs.
 
     Never inserts or updates `listing` or `instrument`: this function only ever
     SELECTs from `listing` (to find the id to attach a member to). A passing
@@ -646,7 +817,9 @@ def write_draft(conn, result: ScreenResult, run_id: str) -> WriteDraftResult:
     registry_seed (that hole is in code that inserts/updates `listing`; there is
     no such statement anywhere in this function).
     """
-    _raise_if_unwritable(result)
+    active_symbols = _active_universe_symbols(conn, venues=SCREENED_VENUES)
+    unevaluated = _unevaluated_symbols(result, active_symbols)
+    _raise_if_unwritable(result, unevaluated)
 
     cur = conn.cursor()
     try:
@@ -713,11 +886,24 @@ def _default_run_id() -> str:
     return f'sr_{dt.date.today():%Y_%m_%d}'
 
 
-def _active_universe_symbols(conn) -> set:
-    """Read-only: used for the dry-run's symmetric-difference report, never for a
-    write decision."""
+def _active_universe_symbols(conn, venues: tuple | None = None) -> set:
+    """Read-only. With `venues=None` (the default), every active_universe symbol
+    regardless of venue -- used for the dry-run's broad symmetric-difference
+    report, which deliberately still shows Yahoo and HIP-3 sub-dex listings as
+    "not in this run" even though nothing in this module ever fetches them: a
+    disclosed, structural scope gap, not what the `venues` form below exists to
+    catch. With `venues` given, restricted to WHERE venue = ANY(venues) -- fix
+    round 3's write_draft() guard calls this with SCREENED_VENUES so a listing on
+    a venue this module's fetches never cover at all (Yahoo; any future venue) is
+    correctly treated as out of scope rather than reported as a silent omission
+    -- see _unevaluated_symbols()."""
+    query = 'SELECT DISTINCT storage_symbol FROM active_universe'
+    params = ()
+    if venues is not None:
+        query += ' WHERE venue = ANY(%s)'
+        params = (list(venues),)
     with conn.cursor() as cur:
-        cur.execute('SELECT DISTINCT storage_symbol FROM active_universe')
+        cur.execute(query, params)
         return {row[0] for row in cur.fetchall()}
 
 
@@ -755,6 +941,20 @@ def _print_symmetric_difference(passed_symbols: set, active_symbols: set) -> Non
     print("symmetric difference vs this run's passed set:")
     print(f'  in this run, not in active_universe ({len(newly_passing)}): {", ".join(newly_passing) or "(none)"}')
     print(f'  in active_universe, not in this run ({len(no_longer_passing)}): {", ".join(no_longer_passing) or "(none)"}')
+
+
+def _print_unevaluated_report(unevaluated: set) -> None:
+    """Fix round 3's fourth outcome, distinct from both 'rejected' (screen() saw
+    the candidate and a threshold failed) and 'unscreenable' (screen() saw the
+    candidate but a required input was missing): an active-universe listing, for
+    SCREENED_VENUES, that never became a candidate at all. See
+    _unevaluated_symbols() and the module docstring's "Unevaluated" paragraph.
+    write_draft() refuses outright while this is non-empty -- this print exists
+    so a --dry-run shows why, before anyone tries --write."""
+    venues = ', '.join(SCREENED_VENUES)
+    print(f'\nunevaluated  : {len(unevaluated)}  (active-universe listings on {venues} never fetched as a candidate at all)')
+    if unevaluated:
+        print(f'  {", ".join(sorted(unevaluated))}')
 
 
 def _print_write_summary(draft: WriteDraftResult) -> None:
@@ -810,6 +1010,10 @@ def main(argv=None) -> int:
         active_symbols = _active_universe_symbols(conn)
         passed_symbols = {c['symbol'] for c in result.passed}
         _print_symmetric_difference(passed_symbols, active_symbols)
+
+        screened_active_symbols = _active_universe_symbols(conn, venues=SCREENED_VENUES)
+        unevaluated = _unevaluated_symbols(result, screened_active_symbols)
+        _print_unevaluated_report(unevaluated)
 
         if not write:
             print('\nDRY RUN -- nothing written. Pass --write (without --dry-run) to create a draft universe_version.')
