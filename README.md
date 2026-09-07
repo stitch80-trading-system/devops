@@ -124,6 +124,16 @@ docker/
             └── prometheus.yaml             # Prometheus datasource
 ```
 
+### Applying a migration to a running stack
+
+Init scripts `001`–`005` run only on an empty volume. From `006` onward, scripts are
+additive and idempotent, and are applied by hand so the volume's data survives:
+
+    docker exec -i timescaledb psql -U trading -d trading_data < docker/init-scripts/006-instrument-registry.sql
+
+`docker compose down -v` destroys the backfill (640,826 rows as of Phase 5) and is not
+a migration strategy. Every script from `006` on must be safe to run twice.
+
 ## Kubernetes
 
 _Coming soon._
