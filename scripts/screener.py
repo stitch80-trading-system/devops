@@ -26,6 +26,11 @@ and all screen() ever reads):
     efficiency_ratio   float|None   0..1 trend-efficiency measure
     is_hourly_funding  bool|None    True if funding settles on an interval that is
                                        anomalously short for a standard perpetual
+    funding_interval_hours float|None  the real settlement interval, in hours,
+                                       that is_hourly_funding above is derived
+                                       from (fix round 4); None only when
+                                       genuinely unavailable -- never a guessed
+                                       default
     contract_type      str          Binance's raw exchangeInfo contractType
                                        ('PERPETUAL' | 'TRADIFI_PERPETUAL', fix
                                        round 3) or the constant 'PERPETUAL' for
@@ -131,6 +136,38 @@ predates and is independent of the TRADIFI fix above -- it already affected the
 majority of plain crypto candidates before this round touched anything -- so it
 is reported here rather than fixed as a drive-by.
 
+Fix round 4 (verified live 2026-09-08): is_hourly_funding's periods_per_year --
+flagged, not fixed, at the end of round 3 above -- was a binary (24*365 if
+hourly else 3*365, i.e. assumed 8h) even though fundingInfo lists a real,
+explicit interval for every TRADING+USDT symbol on the venue today (0 absences
+observed, TRADIFI and ordinary alike -- reconfirmed this round). Of 528 live
+ordinary PERPETUAL contracts, 417 settle every 4 hours, not 8; of 190
+TRADIFI_PERPETUAL contracts, 24 do. Collapsed into the "not hourly" branch,
+every one of those 441 candidates had funding_apr and funding_sd understated by
+exactly 2x -- e.g. AEROUSDT's live lastFundingRate (0.00005) annualised to
+5.475% under the old assumed-8h path versus the correct 10.95% at its real 4h
+interval, misjudging it against max_abs_funding_apr and max_funding_sd
+(thresholds 12 and 35 -- see registry_seed.SCREENER_FILTERS) on a number that
+was never the real one.
+
+Fixed by carrying the real interval on the candidate (funding_interval_hours,
+new this round) and computing periods_per_year directly from it -- 24 /
+interval_hours * 365, see _funding_periods_per_year() -- as the one shared
+value funding_apr and funding_sd both read, the same sharing round 2 already
+established between them; only the formula behind that shared value has
+changed. is_hourly_funding is now purely a derived view of the interval (== 1),
+kept only because exclude_hourly_funding needs a boolean, not an hours value --
+it is no longer itself an independently stored fact, on either venue (see
+_hyperliquid_candidate()). fetch_binance()'s "absent from fundingInfo means the
+platform default" fallback (see its own comment) is unchanged and still
+applies -- live-dormant today, not dead, per the 0 absences above. A symbol
+whose interval is present but genuinely unusable (never observed live, but not
+a shape ruled out by fundingInfo's own documentation) resolves to None rather
+than being defaulted -- exactly like any other missing input in this module: it
+makes the candidate unscreenable for max_abs_funding_apr, max_funding_sd, and
+(while the switch is active) exclude_hourly_funding, never silently treated as
+an 8h symbol.
+
 Unscreenable: screen() now has a third outcome besides passed and rejected. A
 candidate whose field for some ACTIVE filter is None cannot be judged against
 that filter, and a partial judgement is not a judgement -- so it is judged
@@ -202,6 +239,14 @@ BINANCE_SLEEP_S = 0.15
 # ~333 days of history, comfortably more than one funding cycle's worth of
 # dispersion to measure a standard deviation from.
 BINANCE_FUNDING_HISTORY_LIMIT = 1000
+# Binance's documented platform default (Get Funding Rate Info): a symbol absent
+# from the bulk fundingInfo response is on this interval -- a verified venue
+# semantic, not a guess (see fetch_binance()'s own comment for the citation).
+# Fix round 4: used to actually resolve that absence to a real number so
+# periods_per_year can be computed the same way regardless of whether a symbol's
+# interval came from fundingInfo directly or from this fallback -- see
+# _binance_candidate() and the module docstring's "Fix round 4" paragraph.
+BINANCE_DEFAULT_FUNDING_INTERVAL_HOURS = 8
 # The correlation window docs/CONTEXT.md's Cluster entry defines: "A correlation
 # group at rho >= 0.7 over 136 days of returns" (also 006-instrument-registry.sql's
 # instrument.cluster_id comment). This screener does not itself compute a
@@ -256,8 +301,12 @@ HYPERLIQUID_URL = 'https://api.hyperliquid.xyz/info'
 # hour at one eighth of the computed rate for each hour." This also corroborates
 # _hyperliquid_candidate()'s funding_apr math below, which has annualised
 # ctx['funding'] as an hourly rate (x24x365) since round 0. A real, venue-wide
-# measurement, not a per-symbol guess -- see rule 2 of the fix-round brief.
-HYPERLIQUID_FUNDING_IS_HOURLY = True
+# measurement of the settlement interval, not a per-symbol guess -- see rule 2 of
+# the fix-round brief. Fix round 4: is_hourly_funding is derived from this
+# (== 1) rather than stored as its own independent fact, the same "carry the
+# interval, derive the boolean" shape the Binance side now has -- see
+# _hyperliquid_candidate() and _binance_candidate().
+HYPERLIQUID_FUNDING_INTERVAL_HOURS = 1
 
 # Canonical order, matching the table in the task brief. Used both for the order in
 # which screen() checks a candidate and for stable report printing.
@@ -368,14 +417,15 @@ def fetch_binance(limit: int | None = None) -> list:
     time.sleep(BINANCE_SLEEP_S)
     # Bulk, no ?symbol= -- Binance's documented semantic (Get Funding Rate Info):
     # this lists ONLY symbols with a non-default fundingIntervalHours. A symbol
-    # absent here is on the platform default (8h, i.e. NOT hourly) -- that is a
-    # documented venue semantic, not a placeholder, so absence maps to False below.
-    # Fix round 3, verified live: every TRADING+USDT symbol on the venue today,
-    # TRADIFI_PERPETUAL and ordinary PERPETUAL alike, is actually present here (0
-    # absences observed) -- this branch is live-dormant, not dead: it is still the
-    # documented fallback if that ever changes, so it stays. See the module
-    # docstring's "Fix round 3" paragraph for what the real, present intervals
-    # turned out to be and why that is a separate, unfixed finding.
+    # absent here is on the platform default (BINANCE_DEFAULT_FUNDING_INTERVAL_HOURS,
+    # today 8h) -- that is a documented venue semantic, not a placeholder, applied
+    # below via the funding_interval_hours_by_symbol.get(symbol, ...) default.
+    # Verified live (fix round 3, reconfirmed fix round 4): every TRADING+USDT
+    # symbol on the venue today, TRADIFI_PERPETUAL and ordinary PERPETUAL alike,
+    # is actually present here (0 absences observed) -- this branch is
+    # live-dormant, not dead: it is still the documented fallback if that ever
+    # changes, so it stays. See the module docstring's "Fix round 4" paragraph
+    # for what the real, present intervals are and how they are now used.
     funding_info = _http_get_json(f'{BINANCE_BASE_URL}/fapi/v1/fundingInfo')
     time.sleep(BINANCE_SLEEP_S)
 
@@ -401,7 +451,15 @@ def fetch_binance(limit: int | None = None) -> list:
     candidates = []
     for symbol_info, ticker, premium in to_fetch:
         symbol = symbol_info['symbol']
-        funding_interval_hours = funding_interval_hours_by_symbol.get(symbol)  # None => default 8h
+        # Fix round 4: resolved to the real value right here, not left as a raw
+        # maybe-None for _binance_candidate() to interpret -- absence from
+        # fundingInfo means the documented platform default (see the comment on
+        # the fundingInfo call above), applied with a plain dict-.get() default so
+        # "absent" can never be confused with "present but unusable"
+        # (_binance_candidate()'s concern -- a different, genuinely unavailable
+        # case; see its own comment).
+        funding_interval_hours = funding_interval_hours_by_symbol.get(
+            symbol, BINANCE_DEFAULT_FUNDING_INTERVAL_HOURS)
         # A handful of real, currently-live Binance perpetuals carry non-ASCII
         # symbol names (e.g. the CN-market memecoins seen in round 0's live output:
         # "币安人生USDT", "牛来USDT") -- quote() percent-encodes
@@ -424,6 +482,28 @@ def fetch_binance(limit: int | None = None) -> list:
     return candidates
 
 
+def _funding_periods_per_year(interval_hours):
+    """
+    The number of funding periods in a year for a real settlement interval, in
+    hours: 24 / interval_hours periods per day, times 365 days. Fix round 4:
+    shared by funding_apr and funding_sd in _binance_candidate() -- computed
+    here once, in one place, so the two can never drift by deriving it two
+    different ways (the same single-variable sharing round 2 already
+    established between them; only the formula behind that shared value has
+    changed). Replaces a binary that assumed every non-hourly symbol settled on
+    the 8h platform default -- see the module docstring's "Fix round 4"
+    paragraph for the live distribution that made that assumption wrong for
+    most candidates (417 of 528 ordinary PERPETUAL contracts, 24 of 190
+    TRADIFI_PERPETUAL, settle every 4h, not 8h).
+
+    None in, None out: an interval that could not be measured (see
+    _binance_candidate()) yields no periods_per_year -- never a guessed one.
+    """
+    if interval_hours is None:
+        return None
+    return 24.0 / interval_hours * 365.0
+
+
 def _annualised_funding_sd(rates: list, periods_per_year: float):
     """
     Population standard deviation of a real per-period funding-rate series (raw
@@ -436,8 +516,11 @@ def _annualised_funding_sd(rates: list, periods_per_year: float):
     None with fewer than two rates: a standard deviation needs at least two points
     to mean anything, and a guessed number here is exactly what this fix round
     exists to remove. This is what max_funding_sd was always meant to measure.
+    None periods_per_year (fix round 4: a genuinely unavailable funding interval,
+    never substituted -- see _binance_candidate()) also yields None, for the same
+    reason: no real periods_per_year means no real annualisation.
     """
-    if len(rates) < 2:
+    if len(rates) < 2 or periods_per_year is None:
         return None
     return statistics.pstdev(rates) * 100.0 * math.sqrt(periods_per_year)
 
@@ -495,24 +578,33 @@ def _binance_candidate(symbol_info: dict, ticker: dict, premium: dict, now_ms: f
     mark_price = float(premium['markPrice'])
     funding_rate = float(premium.get('lastFundingRate') or 0.0)
 
-    # fundingInfo lists a symbol only when its interval is non-default (see
-    # fetch_binance()); absence here means the platform default (8h), i.e. False.
-    is_hourly_funding = funding_interval_hours == 1
+    # Fix round 4: funding_interval_hours is the real settlement interval, in
+    # hours, not a binary. fetch_binance() has already resolved "absent from
+    # fundingInfo" to BINANCE_DEFAULT_FUNDING_INTERVAL_HOURS before calling this
+    # function (see its own comment for the citation) -- so a None reaching this
+    # point means the value handed to this call is genuinely unusable, not merely
+    # absent. A non-positive value (never observed live, but not a shape
+    # fundingInfo's own documentation rules out) is treated the same defensive
+    # way. Either case is never substituted with the platform default, which
+    # specifically means "absent from the list" -- see the module docstring's
+    # "Fix round 4" paragraph.
+    if funding_interval_hours is not None and funding_interval_hours <= 0:
+        funding_interval_hours = None
+    # One periods_per_year, shared by funding_apr and funding_sd below, so the two
+    # can never drift by deriving it two different ways -- see
+    # _funding_periods_per_year().
+    periods_per_year = _funding_periods_per_year(funding_interval_hours)
+    # Derived from the interval, not stored independently: exclude_hourly_funding
+    # is the only filter that reads this, and it needs a boolean, not an hours
+    # value -- see _failing_filters()/_missing_inputs(). None (genuinely
+    # unavailable), not False, so an unmeasured interval is never silently read
+    # as "confirmed not hourly".
+    is_hourly_funding = None if funding_interval_hours is None else funding_interval_hours == 1
 
     oi_qty = oi_raw.get('openInterest') if oi_raw else None
     oi_usd = float(oi_qty) * mark_price if oi_qty is not None else None
 
     funding_rates = [float(r['fundingRate']) for r in (funding_history_raw or [])]
-    # Fix round 3 (found, not fixed -- see the module docstring's "Fix round 3"
-    # paragraph for the live distribution behind this): this is still a binary --
-    # hourly (24 periods/year) or else the 8h platform default (3/year) -- even
-    # though fundingInfo's real fundingIntervalHours is neither for most live
-    # symbols today (4h is now the common case, both TRADIFI and ordinary
-    # PERPETUAL). funding_interval_hours itself is available right here and
-    # unused for anything but the ==1 comparison above; using it directly
-    # (24 / actual_hours * 365) would fix this properly, but that is a bigger,
-    # unscoped change to a filter this round was not dispatched to touch.
-    periods_per_year = 24 * 365 if is_hourly_funding else 3 * 365
     funding_sd = _annualised_funding_sd(funding_rates, periods_per_year)
 
     closes = [float(k[4]) for k in (klines_raw or [])]
@@ -524,17 +616,14 @@ def _binance_candidate(symbol_info: dict, ticker: dict, premium: dict, now_ms: f
         'oi_usd': oi_usd,
         'vol_usd_24h': quote_volume,
         'history_days': history_days,
-        # Fix round 2: now uses the SAME periods_per_year as funding_sd just above,
-        # instead of hardcoding the platform-default 8h/3-per-day interval for
-        # every symbol regardless of is_hourly_funding. Round 1 left this
-        # inconsistent -- flagged in its own report as "worth revisiting" -- and it
-        # was inert in round 1's live evidence only because exclude_hourly_funding
-        # already excludes every hourly-funding symbol before funding_apr's value
-        # would matter. That made it a trap, not a non-issue: the moment
-        # exclude_hourly_funding is switched off, an hourly-funding symbol's
-        # funding_apr would be understated by roughly 8x (3/day vs. the correct
-        # 24/day) with no test catching it. Fixed now rather than left as found.
-        'funding_apr': funding_rate * periods_per_year * 100.0,
+        # Fix round 2 first made this share funding_sd's periods_per_year instead
+        # of hardcoding the platform-default 8h/3-per-day interval regardless of
+        # is_hourly_funding. Fix round 4: that shared periods_per_year is now
+        # itself derived from the real interval (see _funding_periods_per_year())
+        # rather than a hardcoded hourly/8h binary -- None exactly when
+        # funding_interval_hours is (a genuinely unavailable interval, never
+        # substituted), so funding_apr is unmeasured, not guessed, in that case.
+        'funding_apr': funding_rate * periods_per_year * 100.0 if periods_per_year is not None else None,
         'funding_sd': funding_sd,
         'ann_vol_pct': ann_vol_pct,
         'efficiency_ratio': efficiency_ratio,
@@ -545,6 +634,12 @@ def _binance_candidate(symbol_info: dict, ticker: dict, premium: dict, now_ms: f
         # output, or a future filter, can tell them apart. Never read by
         # screen() itself.
         'contract_type': symbol_info['contractType'],
+        # Fix round 4: the real settlement interval, in hours, that
+        # is_hourly_funding and periods_per_year both derive from -- carried
+        # through so a reader of the output can see the real number instead of
+        # just the hourly/not-hourly binary. See the module docstring's
+        # "Fix round 4" paragraph.
+        'funding_interval_hours': funding_interval_hours,
     }
 
 
@@ -608,17 +703,27 @@ def _hyperliquid_candidate(asset: dict, ctx: dict) -> dict:
         # or rejected all 233 candidates identically and was one of the five
         # filters this fix round exists to repair.
         'efficiency_ratio': None,
-        # Confirmed hourly settlement -- see HYPERLIQUID_FUNDING_IS_HOURLY above for
-        # the citation. A real, venue-wide measurement, not a per-symbol guess.
-        'is_hourly_funding': HYPERLIQUID_FUNDING_IS_HOURLY,
+        # Fix round 4: derived from the interval (== 1), not stored independently
+        # -- the same "carry the interval, derive the boolean" shape the Binance
+        # side now has (see _binance_candidate()). Confirmed hourly settlement --
+        # see HYPERLIQUID_FUNDING_INTERVAL_HOURS above for the citation. A real,
+        # venue-wide measurement, not a per-symbol guess.
+        'is_hourly_funding': HYPERLIQUID_FUNDING_INTERVAL_HOURS == 1,
         # Fix round 3: a cited, venue-wide fact, not a per-candidate guess or a
-        # live fetch -- same category as HYPERLIQUID_FUNDING_IS_HOURLY above. This
-        # fetch is main-dex only (see this function's own docstring), and
+        # live fetch -- same category as HYPERLIQUID_FUNDING_INTERVAL_HOURS above.
+        # This fetch is main-dex only (see this function's own docstring), and
         # Hyperliquid's main dex lists nothing but standard linear crypto
         # perpetuals; no contract-type field exists on this endpoint to read
         # instead. A TRADIFI-shaped contract on this venue, if one existed, would
         # live on a HIP-3 sub-dex, already out of this fetch's scope entirely.
         'contract_type': 'PERPETUAL',
+        # Fix round 4: the same cited fact as HYPERLIQUID_FUNDING_INTERVAL_HOURS
+        # above, carried through as its own candidate field now that
+        # funding_interval_hours exists in the shared candidate contract (see
+        # _binance_candidate()) -- reads the same module constant is_hourly_
+        # funding above does, never stored as two independent facts that could
+        # drift apart.
+        'funding_interval_hours': HYPERLIQUID_FUNDING_INTERVAL_HOURS,
     }
 
 

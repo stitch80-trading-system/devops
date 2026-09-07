@@ -74,6 +74,23 @@ unevaluated and appears in none of passed/rejected_by/unscreenable_by; a
 disjointness test with one candidate in each of the four outcomes; and a
 write_draft() test proving it refuses, naming the listing, while one is
 unevaluated -- the same shape as the pre-existing unscreenable refusal.
+
+Fix round 4 fixes the defect round 3 flagged but explicitly left out of its own
+scope: is_hourly_funding's periods_per_year was a binary (24*365 if hourly else
+3*365, i.e. assumed 8h) even though fundingInfo reports a real, explicit
+interval for every TRADING+USDT symbol on the venue -- collapsing every
+4h-funding symbol (417 of 528 live ordinary PERPETUAL contracts, 24 of 190
+TRADIFI_PERPETUAL) into the 8h branch and understating its funding_apr/
+funding_sd by exactly 2x. New tests: _funding_periods_per_year() against
+hand-computed values for 1h/4h/8h (8760/2190/1095 -- a fixture using only 8h
+would pass under the old binary unchanged); a fetch_binance() test pinning that
+a 4h symbol's funding_apr is exactly double what the same raw rate produced
+under the old assumed-8h path; a test proving exclude_hourly_funding still
+rejects only a genuinely-hourly candidate among real 1h/4h/8h candidates, not
+anything merely shorter than 8h (a fixture using only 1h/8h cannot tell "==1"
+apart from "<8"); and a test proving a candidate whose funding interval is
+present but unusable resolves to None and is unscreenable for every filter
+that needs it, never silently defaulted to 8h.
 """
 import json
 import math
@@ -122,6 +139,11 @@ def _candidate(symbol, **overrides):
         # fetch_hyperliquid() both always set it -- kept here too so
         # set(c) == set(BASELINE) in the fetch-parsing tests stays meaningful.
         'contract_type': 'PERPETUAL',
+        # Fix round 4: likewise never read by screen() itself -- is_hourly_funding
+        # above is what the eight filters see -- but part of the candidate dict
+        # contract now that fetch_binance()/fetch_hyperliquid() both always set
+        # it. 8.0 (not hourly), consistent with is_hourly_funding=False above.
+        'funding_interval_hours': 8.0,
     }
     base.update(overrides)
     return base
@@ -564,6 +586,25 @@ def test_efficiency_ratio_and_volatility_use_their_own_window_constants():
     assert ann_vol_pct != pytest.approx(expected_ann_vol_pct_if_wrongly_narrowed)
 
 
+# ── Fix round 4: periods_per_year, a third pure computation, checked the same
+# way as the two above -- against hand-derived values, not the function's own
+# output. A fixture using only 1h and 8h would already pass under the binary
+# this replaces (24*365 if hourly else 3*365 happens to equal the correct
+# answer at exactly those two points); 4h is the value that tells them apart. ──
+
+def test_funding_periods_per_year_matches_hand_computed_values_for_1h_4h_and_8h():
+    """24 / interval_hours * 365, hand-computed: 24/1*365 = 8760, 24/4*365 =
+    2190, 24/8*365 = 1095."""
+    assert screener._funding_periods_per_year(1) == pytest.approx(8760)
+    assert screener._funding_periods_per_year(4) == pytest.approx(2190)
+    assert screener._funding_periods_per_year(8) == pytest.approx(1095)
+
+
+def test_funding_periods_per_year_is_none_when_the_interval_is_none():
+    """No real interval means no real periods_per_year -- never a guessed one."""
+    assert screener._funding_periods_per_year(None) is None
+
+
 # ── fetch_binance()/fetch_hyperliquid(): parsing/shape only, against canned
 # responses shaped like the real ones (verified live, see screener.py's module
 # docstring) -- not live calls, so these run every time, not just at Step 5. ──
@@ -712,6 +753,129 @@ def test_funding_apr_annualisation_differs_eightfold_between_hourly_and_8h_fundi
     # Same input rate, exactly 8x apart purely from the interval flag -- this is
     # the trap fix round 2 closes (round 1 would have shown 1x here, not 8x).
     assert hourly_candidate['funding_apr'] == pytest.approx(eight_hour_candidate['funding_apr'] * 8)
+
+
+# ── Fix round 4: the real interval, not a binary. is_hourly_funding's
+# periods_per_year was still 24*365-if-hourly-else-3*365 (i.e. assumed 8h) even
+# though fundingInfo reports a real interval for every symbol -- live evidence
+# found 417 of 528 ordinary PERPETUAL contracts actually settle every 4h, not
+# 8h (see the module docstring's "Fix round 4" paragraph). The eightfold test
+# above only ever exercises 1h and 8h, both of which the old binary happened to
+# get right; every test below specifically exercises 4h, the value that
+# exposes it. ──────────────────────────────────────────────────────────────
+
+def test_fetch_binance_funding_apr_at_4h_is_exactly_double_the_old_assumed_8h_value(monkeypatch):
+    """This is the regression that motivated the fix, pinned directly: the same
+    raw lastFundingRate, reported at a real 4h interval, must annualise to
+    exactly 2x what the OLD code's assumed-8h path produced from that same
+    rate -- not a coincidental value, the specific 2x that periods_per_year
+    going from 1095 (3*365, assumed 8h) to 2190 (24/4*365, the real 4h) implies.
+    A fixture using only 1h/8h (the eightfold test above) exercises neither the
+    real formula nor this defect."""
+    last_funding_rate = 0.0001  # matches _binance_canned_responses()'s premiums fixture
+
+    def _fake_urlopen_for(responses):
+        def _fake_urlopen(req, timeout=None):
+            return _FakeHTTPResponse(responses[req.full_url])
+        return _fake_urlopen
+
+    monkeypatch.setattr(screener.time, 'sleep', lambda s: None)
+
+    monkeypatch.setattr(screener.urllib.request, 'urlopen', _fake_urlopen_for(
+        _binance_canned_responses(funding_info=[])))  # absent -> old code's "8h" default
+    [eight_hour_candidate] = screener.fetch_binance()
+
+    monkeypatch.setattr(screener.urllib.request, 'urlopen', _fake_urlopen_for(
+        _binance_canned_responses(funding_info=[
+            {'symbol': 'BTCUSDT', 'fundingIntervalHours': 4, 'adjustedFundingRateCap': '0.03',
+             'adjustedFundingRateFloor': '-0.03', 'disclaimer': False},
+        ])))
+    [four_hour_candidate] = screener.fetch_binance()
+
+    assert eight_hour_candidate['funding_apr'] == pytest.approx(10.95)  # 0.0001 * 1095 * 100
+    # Hand-computed against the real 4h interval: 0.0001 * (24/4*365) * 100 = 21.9.
+    assert four_hour_candidate['funding_apr'] == pytest.approx(21.9)
+    assert four_hour_candidate['funding_apr'] == pytest.approx(eight_hour_candidate['funding_apr'] * 2)
+    assert four_hour_candidate['funding_interval_hours'] == 4
+    assert four_hour_candidate['is_hourly_funding'] is False
+
+
+def _binance_candidate_for_interval(symbol, funding_interval_hours):
+    """A single Binance candidate, built directly via _binance_candidate() rather
+    than through fetch_binance()'s HTTP-mocked pipeline, that clears every one of
+    FILTERS' eight thresholds by a comfortable margin regardless of which
+    funding_interval_hours it is given -- the funding rate (0.00001) is small
+    enough that even the hourly case's funding_apr (0.00001*8760*100 = 8.76)
+    stays under max_abs_funding_apr (12), so exclude_hourly_funding specifically,
+    not funding_apr's magnitude, is what the tests below isolate."""
+    onboard_ms = 1567965300000
+    symbol_info = {'symbol': symbol, 'contractType': 'PERPETUAL', 'status': 'TRADING',
+                   'quoteAsset': 'USDT', 'onboardDate': onboard_ms}
+    ticker = {'quoteVolume': '50000000'}
+    premium = {'markPrice': '50600', 'lastFundingRate': '0.00001'}
+    now_ms = onboard_ms + 400 * 86_400_000  # 400 days of history, comfortably > 120
+    oi_raw = {'openInterest': '1000'}  # * markPrice = 50,600,000 USD, comfortably > 10,000,000
+    funding_history_raw = [{'fundingRate': '0.00001'}, {'fundingRate': '0.00002'}]
+    # A clean 30-day monotonic ramp: efficiency_ratio == 1.0 (comfortably > 0.20),
+    # ann_vol_pct small (comfortably < 160). Only close (index 4) is read.
+    klines_raw = [[0, '0', '0', '0', str(100.0 + i), '0', 0, '0', 0, '0', '0', '0']
+                  for i in range(30)]
+    return screener._binance_candidate(
+        symbol_info, ticker, premium, now_ms, oi_raw, funding_history_raw,
+        klines_raw, funding_interval_hours)
+
+
+def test_binance_candidate_derives_is_hourly_funding_from_the_real_interval_not_a_below_8h_check():
+    """is_hourly_funding must mean 'settles exactly hourly', not 'settles more
+    often than the 8h default' -- a fixture using only 1h and 8h would pass
+    under either definition; 4h is the value that tells them apart. If a future
+    change widened the check to interval_hours < 8, this fails on the 4h case."""
+    hourly = _binance_candidate_for_interval('ONEHOUR', 1)
+    four_hour = _binance_candidate_for_interval('FOURHOUR', 4)
+    eight_hour = _binance_candidate_for_interval('EIGHTHOUR', 8)
+
+    assert hourly['is_hourly_funding'] is True
+    assert four_hour['is_hourly_funding'] is False
+    assert eight_hour['is_hourly_funding'] is False
+
+
+def test_exclude_hourly_funding_rejects_only_the_hourly_one_of_1h_4h_and_8h_candidates():
+    """The switch itself, exercised against real, differently-metered candidates
+    rather than hand-set booleans: a 1h candidate is rejected, a 4h and an 8h
+    candidate are both admitted outright, with every other FILTERS threshold
+    comfortably cleared by construction (see _binance_candidate_for_interval()).
+    The switch must not silently widen to 'anything shorter than 8h'."""
+    hourly = _binance_candidate_for_interval('ONEHOUR', 1)
+    four_hour = _binance_candidate_for_interval('FOURHOUR', 4)
+    eight_hour = _binance_candidate_for_interval('EIGHTHOUR', 8)
+
+    result = screener.screen([hourly, four_hour, eight_hour], FILTERS)
+
+    assert result.rejected_by == {'exclude_hourly_funding': ['ONEHOUR']}
+    assert {c['symbol'] for c in result.passed} == {'FOURHOUR', 'EIGHTHOUR'}
+
+
+def test_a_binance_candidate_with_no_available_funding_interval_is_unscreenable_not_silently_8h():
+    """A symbol whose fundingIntervalHours is present but not a usable positive
+    number (never observed live, but not a shape fundingInfo's own docs rule
+    out) is a genuinely different case from mere absence, which has a documented
+    meaning (see fetch_binance()'s own comment for the citation) -- it must
+    resolve to None and make the candidate unscreenable for every filter that
+    needs a real interval, never silently substituted with
+    BINANCE_DEFAULT_FUNDING_INTERVAL_HOURS or any other guessed value."""
+    candidate = _binance_candidate_for_interval('BADINTERVAL', 0)
+    assert candidate['funding_interval_hours'] is None
+    assert candidate['funding_apr'] is None
+    assert candidate['funding_sd'] is None
+    assert candidate['is_hourly_funding'] is None
+
+    result = screener.screen([candidate], FILTERS)
+
+    assert result.passed == []
+    assert result.rejected_by == {}
+    assert set(result.unscreenable_by) == {'max_abs_funding_apr', 'max_funding_sd', 'exclude_hourly_funding'}
+    for filter_name in result.unscreenable_by:
+        assert result.unscreenable_by[filter_name] == ['BADINTERVAL']
 
 
 def test_fetch_binance_limit_caps_which_symbols_get_the_expensive_per_symbol_calls(monkeypatch):
@@ -909,6 +1073,9 @@ def test_fetch_hyperliquid_parses_a_minimal_canned_response_into_a_well_formed_c
     # Confirmed hourly settlement, official docs (see screener.py's module
     # docstring for the citation) -- a real measurement, not a placeholder.
     assert c['is_hourly_funding'] is True
+    # Fix round 4: the interval is_hourly_funding above is derived from (== 1),
+    # not stored independently -- see HYPERLIQUID_FUNDING_INTERVAL_HOURS.
+    assert c['funding_interval_hours'] == 1
     # Fix round 3: a cited, venue-wide fact (main dex lists only standard linear
     # crypto perpetuals), not a per-candidate guess -- see _hyperliquid_candidate().
     assert c['contract_type'] == 'PERPETUAL'
