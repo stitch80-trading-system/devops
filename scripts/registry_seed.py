@@ -61,6 +61,16 @@ class AlreadySeeded(Exception):
     replace its universe_version (and cascade its members), or pick a new id."""
 
 
+class StorageSymbolCollision(Exception):
+    """Two listings in one seed would share a storage_symbol. Two listings can never
+    share one: enriched_klines keeps data_source OUTSIDE its primary key, so two
+    listings writing the same storage_symbol would overwrite each other's bars, and
+    listing_storage_symbol_uq exists to refuse exactly this at the database level.
+    seed()'s own ON CONFLICT (storage_symbol) DO UPDATE (needed to make a --force
+    re-seed of the SAME data idempotent) would silently pick a winner instead of
+    raising, so this must be caught before either row is ever written."""
+
+
 @dataclass(frozen=True)
 class SeedData:
     instruments: list  # dicts: underlying, family, cluster_id, display_name, synthesised
@@ -259,6 +269,33 @@ def load_seed_rows(resolved_csv: Path, coverage_csv: Path, instruments_py: Path)
     )
 
 
+def _check_no_storage_symbol_collisions(listings: list) -> None:
+    """
+    Guards against the latent corruption path a prior review caught: a Yahoo proxy
+    symbol whose bare hl_coin happens to equal an existing venue listing's
+    storage_symbol (load_seed_rows()'s `elif hl_coin in storage_symbol_to_underlying`
+    branch resolves the right underlying but still appends a listing with that same
+    storage_symbol). Runs before seed() touches the connection at all, so a
+    collision is refused with zero statements executed -- never resolved by writing.
+    """
+    by_storage_symbol = {}
+    for lst in listings:
+        prior = by_storage_symbol.get(lst['storage_symbol'])
+        if prior is not None:
+            raise StorageSymbolCollision(
+                f"storage_symbol {lst['storage_symbol']!r} is claimed by two listings: "
+                f"({prior['venue']}, api_symbol={prior['api_symbol']!r}, "
+                f"fee_bps={prior['fee_bps']!r}, funding_apr={prior['funding_apr']!r}, "
+                f"funding_sd={prior['funding_sd']!r}) and "
+                f"({lst['venue']}, api_symbol={lst['api_symbol']!r}, "
+                f"fee_bps={lst['fee_bps']!r}, funding_apr={lst['funding_apr']!r}, "
+                f"funding_sd={lst['funding_sd']!r}). Refusing to seed either -- two "
+                "listings can never share a storage_symbol; rename the colliding "
+                "symbol upstream instead."
+            )
+        by_storage_symbol[lst['storage_symbol']] = lst
+
+
 def seed(conn, data: SeedData, screener_run_id: str, activate: bool, force: bool = False) -> SeedResult:
     """
     One transaction: a half-seeded universe version is worse than none, because
@@ -266,6 +303,8 @@ def seed(conn, data: SeedData, screener_run_id: str, activate: bool, force: bool
     below runs on the connection's existing (autocommit-off) transaction; the
     whole thing commits once at the end, or rolls back on any exception.
     """
+    _check_no_storage_symbol_collisions(data.listings)
+
     cur = conn.cursor()
     try:
         cur.execute('SELECT 1 FROM screener_run WHERE id = %s', (screener_run_id,))
@@ -311,6 +350,13 @@ def seed(conn, data: SeedData, screener_run_id: str, activate: bool, force: bool
             )
             instrument_id_by_underlying[inst['underlying']] = cur.fetchone()[0]
 
+        # ON CONFLICT (storage_symbol) DO UPDATE below exists only for --force: a
+        # re-seed with the SAME (or refreshed) source CSVs re-inserts the same 128
+        # storage_symbols and must update them in place rather than raise. It is
+        # NOT what protects against two DIFFERENT listings colliding on one
+        # storage_symbol -- that is refused up front by
+        # _check_no_storage_symbol_collisions(), before this loop or any other
+        # statement in seed() runs, so a real collision can never reach this UPDATE.
         listing_id_by_storage_symbol = {}
         for lst in data.listings:
             instrument_id = instrument_id_by_underlying[lst['instrument_underlying']]

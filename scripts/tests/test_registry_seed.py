@@ -5,6 +5,8 @@ about that data: exact row counts, the tier distribution, the six ADX overrides,
 and that every coverage row lands on a listing. scratch_db and clean live in
 conftest.py, shared with test_migration_006.py.
 """
+import csv
+import datetime as dt
 import pathlib
 
 import psycopg2.extras
@@ -55,6 +57,12 @@ def seeded(scratch_db, seed_result):
         listings_by_storage = {r['storage_symbol']: dict(r) for r in cur.fetchall()}
 
         cur.execute(
+            'SELECT storage_symbol, interval FROM active_universe WHERE version_id = %s',
+            (seed_result.version_id,),
+        )
+        member_symbol_intervals = {(r['storage_symbol'], r['interval']) for r in cur.fetchall()}
+
+        cur.execute(
             'SELECT venue, seed_symbol, api_symbol, storage_symbol, costs_modelled, fee_bps FROM listing'
         )
         listings = [dict(r) for r in cur.fetchall()]
@@ -100,7 +108,7 @@ def seeded(scratch_db, seed_result):
     return {
         'result': seed_result,
         'counts': {'instrument': instrument_count, 'listing': listing_count, 'universe_member': member_count},
-        'unmapped_coverage_rows': [],  # seed() raises rather than skip -- if we got here, there were none
+        'member_symbol_intervals': member_symbol_intervals,
         'listings_by_storage': listings_by_storage,
         'listings': listings,
         'may_gate_capital_by_venue': may_gate_capital_by_venue,
@@ -131,11 +139,26 @@ def test_seeds_the_verified_row_counts(seeded):
 
 def test_every_coverage_row_becomes_a_member(seeded):
     """
-    Totality, in the direction that matters. A loader that silently skipped rows it
+    Totality, in the direction that matters -- a real set comparison derived from
+    data on both sides, not a hardcoded []. A loader that silently skipped rows it
     could not map would produce a smaller, plausible-looking universe -- exactly the
-    Phase 5 failure shape. Assert on the SET, not the count.
+    Phase 5 failure shape. Assert on the SET, never the count: a count-only check
+    passes when one row is dropped and a different one is double-counted, and it
+    would stay green even if this loader's own `missing` guard were weakened --
+    see test_seed_raises_when_a_member_references_an_unlisted_storage_symbol below
+    for the test that pins that guard directly.
     """
-    assert seeded['unmapped_coverage_rows'] == []
+    with open(COVERAGE_CSV, newline='') as f:
+        expected = {(row['symbol'], row['interval']) for row in csv.DictReader(f)}
+
+    actual = seeded['member_symbol_intervals']
+
+    missing = expected - actual  # in the coverage report, absent from active_universe
+    extra = actual - expected    # in active_universe, backed by no coverage row
+    assert not missing and not extra, (
+        f'{len(missing)} coverage row(s) missing from active_universe: {sorted(missing)}; '
+        f'{len(extra)} active_universe row(s) with no matching coverage row: {sorted(extra)}'
+    )
 
 
 def test_venue_listings_carry_all_three_symbol_namespaces(seeded):
@@ -242,3 +265,93 @@ def test_seeding_twice_is_refused_not_duplicated(scratch_db, seed_data):
     """
     with pytest.raises(registry_seed.AlreadySeeded):
         registry_seed.seed(scratch_db, seed_data, 'sr_2026_09_02', activate=True)
+
+
+# ── The two tests below intentionally cause seed() to raise partway through a
+# real insert sequence (unlike the AlreadySeeded case above, which raises before
+# any statement runs). Because scratch_db is module-scoped with autocommit=True,
+# whatever seed() manages to INSERT before raising is NOT rolled back and persists
+# for the rest of this module's tests. Both fixtures below use symbols that can
+# never collide with the real 2026-09-02 universe (ZZZ-prefixed), and both are
+# placed after every test above that counts rows without filtering by version_id
+# (test_seeds_the_verified_row_counts, test_yahoo_listings_carry_no_costs_...),
+# so the extra rows they leave behind can never change an assertion that already
+# ran and was cached into the module-scoped `seeded` fixture.
+
+
+def test_seed_raises_when_a_member_references_an_unlisted_storage_symbol(scratch_db):
+    """
+    Proves the `missing` guard inside seed() actually bites -- the guard that
+    test_every_coverage_row_becomes_a_member's empty symmetric-difference depends
+    on to mean something. Without this test, that guard could be weakened or
+    deleted and every other test would stay green: this is the one that would
+    catch it, by feeding seed() a member whose storage_symbol matches no listing
+    at all (instruments and listings are both empty -- deliberately minimal, since
+    nothing about them is relevant to this guard) and asserting it raises instead
+    of silently seeding a smaller universe_member set.
+
+    activate=False (draft): the module's own seed above already holds the one
+    allowed 'active' universe_version (universe_version_one_active_uq), so a
+    second activate=True here would raise UniqueViolation on that index before
+    ever reaching the `missing` check this test targets.
+    """
+    data = registry_seed.SeedData(
+        instruments=[],
+        listings=[],
+        members=[{
+            'storage_symbol': 'ZZZNOSUCHSYMBOL', 'interval': '1d', 'tier': 'A',
+            'bar_count': 1, 'first_bar_at': dt.datetime(2020, 1, 1), 'signal_count': 0,
+            'enabled': True,
+        }],
+        overrides={},
+    )
+    with pytest.raises(ValueError, match='failed to map to a listing'):
+        registry_seed.seed(scratch_db, data, 'sr_test_unmapped_member', activate=False)
+
+
+def test_seed_raises_on_a_storage_symbol_collision_between_two_listings(scratch_db):
+    """
+    The latent corruption path from review round 1: a Yahoo proxy whose bare
+    hl_coin happens to equal an existing venue listing's storage_symbol. Left
+    unguarded, ON CONFLICT (storage_symbol) DO UPDATE would silently overwrite the
+    venue listing's real venue/fee_bps/funding_apr/funding_sd with the proxy row's
+    NULLs -- no error, no trace, just a corrupted cost basis for whichever row lost
+    the race. The two listings below deliberately differ in venue AND in every
+    cost column, so a pass here proves the *collision* is refused, not merely that
+    re-inserting one identical row twice is a harmless no-op.
+
+    seed() checks this before conn.cursor() is ever called, so on top of raising,
+    this asserts screener_run stayed empty for this screener_run_id -- literally
+    nothing was written, not even inside a since-rolled-back transaction.
+    activate=False so this stays true even if the guard's position ever moves
+    past the universe_version insert -- it should never depend on there being no
+    already-active version to collide with.
+    """
+    data = registry_seed.SeedData(
+        instruments=[{
+            'underlying': 'ZZZCOIN', 'family': 'equity', 'cluster_id': 'standalone:ZZZCOIN',
+            'display_name': 'Zzz Test Co', 'synthesised': True,
+        }],
+        listings=[
+            {
+                'instrument_underlying': 'ZZZCOIN', 'venue': 'binance', 'seed_symbol': 'ZZZ',
+                'api_symbol': 'ZZZUSDT', 'storage_symbol': 'ZZZCOIN', 'contract_type': 'PERPETUAL',
+                'hip3_dex': None, 'fee_bps': 5.0, 'funding_apr': 9.3, 'funding_sd': 2.0,
+                'is_primary': True, 'costs_modelled': True,
+            },
+            {
+                'instrument_underlying': 'ZZZCOIN', 'venue': 'yahoo', 'seed_symbol': None,
+                'api_symbol': 'ZZZ', 'storage_symbol': 'ZZZCOIN', 'contract_type': None,
+                'hip3_dex': None, 'fee_bps': None, 'funding_apr': None, 'funding_sd': None,
+                'is_primary': False, 'costs_modelled': False,
+            },
+        ],
+        members=[],
+        overrides={},
+    )
+    with pytest.raises(registry_seed.StorageSymbolCollision, match='ZZZCOIN'):
+        registry_seed.seed(scratch_db, data, 'sr_test_storage_symbol_collision', activate=False)
+
+    with scratch_db.cursor() as cur:
+        cur.execute("SELECT count(*) FROM screener_run WHERE id = 'sr_test_storage_symbol_collision'")
+        assert cur.fetchone()[0] == 0
