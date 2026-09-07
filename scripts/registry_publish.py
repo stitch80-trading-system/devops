@@ -165,7 +165,20 @@ def _build_record(row: dict) -> dict:
     Decimal, hence the explicit casts. strategy_overrides comes back already
     decoded as a dict (psycopg2's default jsonb cast) and is re-encoded to a
     JSON string here -- see the module docstring for why that's a string field,
-    not a nested record."""
+    not a nested record.
+
+    strategy_overrides is guarded against SQL NULL explicitly, rather than
+    trusting 006-instrument-registry.sql:136's NOT NULL DEFAULT '{}'::jsonb to
+    always hold: json.dumps(None) would otherwise silently produce the string
+    "null" instead of raising, which is valid JSON but not a JSON object, and
+    Task 7's HOCON parser would choke on it. This guard is what keeps every
+    no-override record's "{}" correct independently of that schema
+    constraint, not the constraint itself."""
+    if row['strategy_overrides'] is None:
+        raise ValueError(
+            f'strategy_overrides is SQL NULL for {_key_for(row)} -- refusing to '
+            'publish json.dumps(None) == "null" as strategyOverrides.'
+        )
     return {
         'versionId': row['version_id'],
         'storageSymbol': row['storage_symbol'],
