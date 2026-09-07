@@ -47,9 +47,22 @@ is not touched, per the task's constraints. Fix round 1 adds three tests for the
 new upfront UnscreenableRun guard: one candidate unscreenable, several candidates
 unscreenable across different filters (the message must name each filter and its
 own count), and zero candidates screened.
+
+Fix round 2 corrects a defect in round 1's own instructions, not in its code
+structure: efficiency_ratio and ann_vol_pct shared one CORRELATION_WINDOW_DAYS
+(136-day) window, which crushed efficiency_ratio toward zero for almost every real
+symbol (Kaufman's ER decays roughly as 1/sqrt(N) over a long enough window unless a
+symbol trends monotonically the whole time). New tests: efficiency_ratio's
+algebraic extremes computed by hand -- a monotonic ramp is exactly 1.0, a
+round-trip back to the start is exactly 0.0 -- a test proving efficiency_ratio and
+ann_vol_pct are sliced from their own, independent window constants (built so the
+two windows give provably different answers, so re-merging the constants in either
+direction fails it), and a test proving funding_apr's annualisation now honours
+is_hourly_funding the same way funding_sd's already did.
 """
 import json
 import math
+import statistics
 import urllib.parse
 
 import psycopg2
@@ -361,7 +374,10 @@ def test_screened_count_includes_unscreenable_candidates():
 
 
 # ── Fix round 1: the two new pure computations, each checked against a
-# hand-derived expected value -- not against the function's own output. ──────
+# hand-derived expected value -- not against the function's own output. Fix round
+# 2 adds efficiency_ratio's algebraic extremes, a test pinning that it and
+# ann_vol_pct read their own independent window constants, and a funding_apr
+# annualisation test below in the fetch_binance() section. ───────────────────────
 
 def test_annualised_funding_sd_matches_a_hand_computed_value():
     """Two funding events, rates 1% and 3% (0.01 and 0.03, as Binance reports
@@ -395,6 +411,86 @@ def test_ann_vol_and_efficiency_matches_hand_computed_values():
 def test_ann_vol_and_efficiency_is_none_with_fewer_than_two_closes():
     assert screener._ann_vol_and_efficiency([100.0]) == (None, None)
     assert screener._ann_vol_and_efficiency([]) == (None, None)
+
+
+# ── Fix round 2: efficiency_ratio's algebraic extremes, computed by hand from its
+# definition (net displacement over total path), and independent of any window
+# constant since both series below are far shorter than EFFICIENCY_RATIO_WINDOW_DAYS. ──
+
+def test_efficiency_ratio_of_a_monotonic_ramp_is_exactly_one():
+    """A price that moves the same direction every single day has net displacement
+    exactly equal to total path length by construction -- ER's algebraic maximum,
+    exactly 1.0, not merely close to it."""
+    closes = [100.0 + i for i in range(10)]  # 100, 101, ..., 109: strictly increasing
+    _, efficiency_ratio = screener._ann_vol_and_efficiency(closes)
+    assert efficiency_ratio == pytest.approx(1.0)
+
+
+def test_efficiency_ratio_of_a_round_trip_is_exactly_zero():
+    """A price that ends exactly where it started has net displacement exactly 0,
+    no matter how much it moved in between -- ER's algebraic minimum, exactly 0.0."""
+    closes = [100.0, 110.0, 95.0, 105.0, 100.0]  # ends back at its own starting price
+    _, efficiency_ratio = screener._ann_vol_and_efficiency(closes)
+    assert efficiency_ratio == pytest.approx(0.0)
+
+
+def _hand_efficiency_ratio(closes):
+    """A second, independent reimplementation of Kaufman's ER used only to build
+    this test's expected values -- deliberately not calling anything in screener.py,
+    so the window-constant test below does not validate the function against its
+    own logic, only against its own PAST answer for a differently-windowed slice."""
+    diffs = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+    total_path = sum(abs(d) for d in diffs)
+    net_move = abs(closes[-1] - closes[0])
+    return (net_move / total_path) if total_path > 0 else 0.0
+
+
+def test_efficiency_ratio_and_volatility_use_their_own_window_constants():
+    """Guards against re-merging ann_vol_pct's and efficiency_ratio's windows back
+    into one shared constant -- fix round 1's actual defect (see the module
+    docstring's "Fix round 2" paragraph). Built at CORRELATION_WINDOW_DAYS's real
+    length with a shape where the TRAILING EFFICIENCY_RATIO_WINDOW_DAYS days are
+    themselves a clean monotonic ramp (hand ER = 1.0) while the FULL window is a
+    choppy sawtooth for most of its length (hand ER far below 1.0) -- so the two
+    windows are made to disagree by a wide, easily-checked margin, and a reversion
+    to one shared window (whichever one) fails this test."""
+    window = screener.CORRELATION_WINDOW_DAYS
+    tail = screener.EFFICIENCY_RATIO_WINDOW_DAYS
+    assert tail < window, 'this test assumes the ER window is strictly the shorter one'
+
+    head_len = window - tail
+    # Head: alternates +1/-1 every day, so its net displacement stays near 0 while
+    # its path length grows with every day -- low ER if it dominates the window.
+    head = [100.0 + (i % 2) for i in range(head_len)]
+    # Tail: a clean, monotonic ramp continuing on from the head's last value.
+    tail_closes = [head[-1] + i for i in range(1, tail + 1)]
+    closes = head + tail_closes
+
+    expected_tail_only_er = _hand_efficiency_ratio(closes[-tail:])
+    expected_full_window_er = _hand_efficiency_ratio(closes)
+    # Sanity-check the fixture itself is non-degenerate before trusting it to pin
+    # anything -- a fixture where both windows happen to agree would pass either way.
+    assert expected_tail_only_er == pytest.approx(1.0)
+    assert expected_full_window_er < 0.5
+    assert expected_tail_only_er != pytest.approx(expected_full_window_er)
+
+    full_returns = [(closes[i] - closes[i - 1]) / closes[i - 1] for i in range(1, len(closes))]
+    expected_ann_vol_pct = statistics.pstdev(full_returns) * 100.0 * math.sqrt(365)
+    tail_returns = [(tail_closes[i] - tail_closes[i - 1]) / tail_closes[i - 1]
+                    for i in range(1, len(tail_closes))]
+    expected_ann_vol_pct_if_wrongly_narrowed = (
+        statistics.pstdev(tail_returns) * 100.0 * math.sqrt(365))
+    assert expected_ann_vol_pct != pytest.approx(expected_ann_vol_pct_if_wrongly_narrowed)
+
+    ann_vol_pct, efficiency_ratio = screener._ann_vol_and_efficiency(closes)
+
+    # efficiency_ratio must come from the TRAILING window, not the full one.
+    assert efficiency_ratio == pytest.approx(expected_tail_only_er)
+    assert efficiency_ratio != pytest.approx(expected_full_window_er)
+    # ann_vol_pct must come from the FULL window, not silently narrowed to match
+    # efficiency_ratio's.
+    assert ann_vol_pct == pytest.approx(expected_ann_vol_pct)
+    assert ann_vol_pct != pytest.approx(expected_ann_vol_pct_if_wrongly_narrowed)
 
 
 # ── fetch_binance()/fetch_hyperliquid(): parsing/shape only, against canned
@@ -478,6 +574,9 @@ def test_fetch_binance_parses_a_minimal_canned_response_into_a_well_formed_candi
     assert c['oi_usd'] == 1000.0 * 50600.0  # openInterest qty x markPrice -- no longer == quoteVolume
     assert c['funding_sd'] == pytest.approx(
         screener._annualised_funding_sd([0.0001, 0.0003], 3 * 365))
+    # lastFundingRate 0.0001 at the platform-default 8h/3-per-day interval, hand-
+    # computed: 0.0001 * 3 * 365 * 100 = 10.95.
+    assert c['funding_apr'] == pytest.approx(10.95)
     assert c['ann_vol_pct'] is not None
     assert c['efficiency_ratio'] is not None
     assert c['is_hourly_funding'] is False
@@ -505,6 +604,43 @@ def test_fetch_binance_marks_is_hourly_funding_true_when_fundinginfo_lists_the_s
     assert c['is_hourly_funding'] is True
     assert c['funding_sd'] == pytest.approx(
         screener._annualised_funding_sd([0.0001, 0.0003], 24 * 365))
+    # Fix round 2: funding_apr must also honour is_hourly_funding, the same way
+    # funding_sd's periods_per_year just above already does. Hand-computed:
+    # lastFundingRate 0.0001 settling hourly annualises to 0.0001*24*365*100 = 87.6.
+    assert c['funding_apr'] == pytest.approx(87.6)
+
+
+def test_funding_apr_annualisation_differs_eightfold_between_hourly_and_8h_funding(monkeypatch):
+    """The same lastFundingRate, annualised two different ways depending only on
+    is_hourly_funding -- isolates fix round 2's fix (funding_apr now uses
+    periods_per_year, not a hardcoded 3*365) from funding_sd's pre-existing,
+    already-correct handling of the same flag. Both expected values are
+    hand-computed from the formula, not from calling any screener function."""
+    last_funding_rate = 0.0001  # matches _binance_canned_responses()'s premiums fixture
+
+    def _fake_urlopen_for(responses):
+        def _fake_urlopen(req, timeout=None):
+            return _FakeHTTPResponse(responses[req.full_url])
+        return _fake_urlopen
+
+    monkeypatch.setattr(screener.time, 'sleep', lambda s: None)
+
+    monkeypatch.setattr(screener.urllib.request, 'urlopen', _fake_urlopen_for(
+        _binance_canned_responses(funding_info=[])))  # absent -> default 8h
+    [eight_hour_candidate] = screener.fetch_binance()
+
+    monkeypatch.setattr(screener.urllib.request, 'urlopen', _fake_urlopen_for(
+        _binance_canned_responses(funding_info=[
+            {'symbol': 'BTCUSDT', 'fundingIntervalHours': 1, 'adjustedFundingRateCap': '0.03',
+             'adjustedFundingRateFloor': '-0.03', 'disclaimer': False},
+        ])))
+    [hourly_candidate] = screener.fetch_binance()
+
+    assert eight_hour_candidate['funding_apr'] == pytest.approx(last_funding_rate * 3 * 365 * 100.0)
+    assert hourly_candidate['funding_apr'] == pytest.approx(last_funding_rate * 24 * 365 * 100.0)
+    # Same input rate, exactly 8x apart purely from the interval flag -- this is
+    # the trap fix round 2 closes (round 1 would have shown 1x here, not 8x).
+    assert hourly_candidate['funding_apr'] == pytest.approx(eight_hour_candidate['funding_apr'] * 8)
 
 
 def test_fetch_binance_limit_caps_which_symbols_get_the_expensive_per_symbol_calls(monkeypatch):

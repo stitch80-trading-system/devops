@@ -34,8 +34,10 @@ Endpoint scope (fix round 1, verified live 2026-09-08): fetch_binance() now make
 three bulk calls (exchangeInfo, ticker/24hr, premiumIndex), a fourth bulk call
 (fundingInfo, the per-symbol funding-interval override list), and three PER-SYMBOL
 calls for every surviving USDT-M perpetual candidate -- openInterest, a funding-rate
-history, and a CORRELATION_WINDOW_DAYS-day klines window (see BINANCE_SLEEP_S and
-CORRELATION_WINDOW_DAYS below for the rate-limit and window-size reasoning).
+history, and a BINANCE_KLINES_LIMIT-day klines window (see BINANCE_SLEEP_S,
+CORRELATION_WINDOW_DAYS and EFFICIENCY_RATIO_WINDOW_DAYS below for the rate-limit
+and window-size reasoning -- one klines call is fetched per symbol and sliced two
+different ways, not fetched twice).
 fetch_hyperliquid() is still exactly the one call from the original task brief,
 metaAndAssetCtxs, main dex only (its documented payload carries no `dex` parameter,
 so HIP-3 sub-dexes such as `xyz:*` are not enumerated here).
@@ -53,6 +55,25 @@ is documented as "not characterizable" by the Phase 5 handoff: deterministic, bu
 with no coherent rule, and the window size is load-bearing rather than a
 performance knob) -- the candidate's field is None. Never a fabricated number
 either way: this is the rule for this round, "measure, or refuse."
+
+Fix round 2 (verified live 2026-09-08): round 1 reused CORRELATION_WINDOW_DAYS (136
+days) as the window for BOTH ann_vol_pct and efficiency_ratio, on a mistaken
+justification that reusing correlation clustering's window kept the screener
+"asking the same question" as that research. It does not -- correlation gets MORE
+stable over a longer lookback, but Kaufman's Efficiency Ratio is a SHORT-horizon
+trend measure that decays roughly as 1/sqrt(N) over any round-tripping path, so a
+136-day window drove it toward zero for almost anything that wasn't monotonically
+trending for four and a half months. Live evidence: BTCUSDT measured
+efficiency_ratio = 0.0119 over 136 days against the 0.20 threshold, versus
+0.29-0.40 over 20/30/50 days -- and min_efficiency_ratio was the sole reason
+BTCUSDT, and 483 of 528 Binance candidates overall (91.6%), failed the full sweep.
+Fixed by giving efficiency_ratio its own EFFICIENCY_RATIO_WINDOW_DAYS constant --
+see that constant's own comment for why 30, and for the honest admission that the
+original research's efficiency-ratio window (if it used one at all) is not
+recorded anywhere in this project, unlike CORRELATION_WINDOW_DAYS. See
+task-5-report.md's "Fix round 2" section for the full accounting, including why
+the number was chosen for stated statistical reasons rather than tuned to
+reproduce any particular pass count.
 
 Unscreenable: screen() now has a third outcome besides passed and rejected. A
 candidate whose field for some ACTIVE filter is None cannot be judged against
@@ -103,10 +124,41 @@ BINANCE_SLEEP_S = 0.15
 BINANCE_FUNDING_HISTORY_LIMIT = 1000
 # The correlation window docs/CONTEXT.md's Cluster entry defines: "A correlation
 # group at rho >= 0.7 over 136 days of returns" (also 006-instrument-registry.sql's
-# instrument.cluster_id comment). Reused here, not re-decided: a screener that
-# measures trend/volatility over a different window than the one clustering and
-# correlation research already uses would be answering a subtly different question.
+# instrument.cluster_id comment). This screener does not itself compute a
+# correlation -- it reuses this number as ann_vol_pct's window (see
+# _ann_vol_and_efficiency() below), because an annualised-volatility estimate is a
+# spread that gets MORE reliable with more daily observations, so asking it over
+# the same long window correlation clustering already uses is a defensible reuse,
+# not a re-decision. Fix round 1 also reused this number as efficiency_ratio's
+# window; fix round 2 undid that -- see EFFICIENCY_RATIO_WINDOW_DAYS below and the
+# module docstring's "Fix round 2" paragraph for why that reuse was wrong.
 CORRELATION_WINDOW_DAYS = 136
+# Kaufman's Efficiency Ratio is a SHORT-horizon trend measure, not a spread: for a
+# path that isn't monotonically trending, ER decays roughly as 1/sqrt(N) as the
+# window N grows, because a chopping price's total path length grows roughly with
+# N while its net displacement does not. Reusing CORRELATION_WINDOW_DAYS (136 days)
+# here was fix round 1's defect -- see the module docstring's "Fix round 2"
+# paragraph for the live BTCUSDT numbers and the full-sweep rejection count that
+# exposed it.
+#
+# 30 is a deliberate choice for this round, not a recovered fact: unlike
+# CORRELATION_WINDOW_DAYS (cited verbatim in docs/CONTEXT.md's Cluster entry), no
+# artifact in this project records what window, if any, the original 2026-09-02
+# research used for an efficiency-ratio-shaped filter. 30 trading days is a
+# conventional short-to-medium trend-following lookback (on the order of a monthly
+# moving-average window), chosen for that statistical reason -- not by searching
+# for whatever window best reproduces this round's or any prior round's pass
+# count, which would fit the screener to its own output rather than measure
+# anything. See task-5-report.md's "Fix round 2" section for the reasoning and for
+# what this window actually produces against the seeded universe, reported
+# as-measured rather than tuned.
+EFFICIENCY_RATIO_WINDOW_DAYS = 30
+# fetch_binance() makes exactly one klines call per symbol; it must not become two
+# just because ann_vol_pct and efficiency_ratio now read two different windows off
+# it. Fetching the longer of the two and slicing the shorter one out of it
+# afterward (see _ann_vol_and_efficiency()) keeps the per-symbol call count at
+# three, unchanged from fix round 1.
+BINANCE_KLINES_LIMIT = max(CORRELATION_WINDOW_DAYS, EFFICIENCY_RATIO_WINDOW_DAYS)
 
 HYPERLIQUID_URL = 'https://api.hyperliquid.xyz/info'
 # Confirmed against Hyperliquid's own docs (fetched 2026-09-08):
@@ -260,7 +312,7 @@ def fetch_binance(limit: int | None = None) -> list:
             f'{BINANCE_BASE_URL}/fapi/v1/fundingRate?symbol={symbol_qs}&limit={BINANCE_FUNDING_HISTORY_LIMIT}')
         time.sleep(BINANCE_SLEEP_S)
         klines_raw = _http_get_json(
-            f'{BINANCE_BASE_URL}/fapi/v1/klines?symbol={symbol_qs}&interval=1d&limit={CORRELATION_WINDOW_DAYS}')
+            f'{BINANCE_BASE_URL}/fapi/v1/klines?symbol={symbol_qs}&interval=1d&limit={BINANCE_KLINES_LIMIT}')
         time.sleep(BINANCE_SLEEP_S)
 
         candidates.append(_binance_candidate(
@@ -290,16 +342,27 @@ def _annualised_funding_sd(rates: list, periods_per_year: float):
 def _ann_vol_and_efficiency(closes: list):
     """
     From a real daily-close series (Binance /fapi/v1/klines, up to
-    CORRELATION_WINDOW_DAYS bars -- fewer for a recently-listed symbol):
+    BINANCE_KLINES_LIMIT bars -- fewer for a recently-listed symbol). The two
+    statistics deliberately read two different windows off this one series -- see
+    CORRELATION_WINDOW_DAYS's and EFFICIENCY_RATIO_WINDOW_DAYS's own comments, and
+    the module docstring's "Fix round 2" paragraph, for why they must not share one.
 
-    ann_vol_pct is the population standard deviation of daily returns, annualised
-    by sqrt(365) -- the same sqrt(365) convention the single-day Parkinson-style
-    proxy this replaces already used.
+    ann_vol_pct is the population standard deviation of daily returns over the
+    FULL series passed in, annualised by sqrt(365) -- the same sqrt(365) convention
+    the single-day Parkinson-style proxy this replaces already used. A standard
+    deviation is a spread estimate that only gets more reliable with more
+    observations, so it is deliberately NOT cut down to efficiency_ratio's shorter
+    window.
 
     efficiency_ratio is Kaufman's Efficiency Ratio: |net price change| over the
-    sum of every day's absolute price change. Naturally in [0, 1], because the
-    total path length can never be less than the net displacement -- the same
-    property the single-bar |close-open|/(high-low) proxy this replaces had.
+    sum of every day's absolute price change, computed over only the TRAILING
+    EFFICIENCY_RATIO_WINDOW_DAYS closes of the series passed in (whatever is
+    available, if the series is shorter than that -- the same "measure over
+    however much real data exists" behaviour every other field in this module
+    already has for a young symbol; the len(closes) < 2 guard below still applies
+    to that shorter slice). Naturally in [0, 1], because the total path length can
+    never be less than the net displacement -- the same property the single-bar
+    |close-open|/(high-low) proxy round 0 used had.
 
     (None, None) with fewer than two closes: no return, and therefore no
     measurement, can be taken from a single price.
@@ -309,9 +372,10 @@ def _ann_vol_and_efficiency(closes: list):
     returns = [(closes[i] - closes[i - 1]) / closes[i - 1] for i in range(1, len(closes))]
     ann_vol_pct = statistics.pstdev(returns) * 100.0 * math.sqrt(365)
 
-    price_diffs = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+    er_closes = closes[-EFFICIENCY_RATIO_WINDOW_DAYS:]
+    price_diffs = [er_closes[i] - er_closes[i - 1] for i in range(1, len(er_closes))]
     total_path = sum(abs(d) for d in price_diffs)
-    net_move = abs(closes[-1] - closes[0])
+    net_move = abs(er_closes[-1] - er_closes[0])
     efficiency_ratio = (net_move / total_path) if total_path > 0 else 0.0
 
     return ann_vol_pct, efficiency_ratio
@@ -348,16 +412,17 @@ def _binance_candidate(symbol_info: dict, ticker: dict, premium: dict, now_ms: f
         'oi_usd': oi_usd,
         'vol_usd_24h': quote_volume,
         'history_days': history_days,
-        # premiumIndex has no fundingIntervalHours field itself -- annualised
-        # assuming the platform-default 8h/3-per-day interval, unchanged from
-        # round 0. NOT adjusted per is_hourly_funding even though that flag is now
-        # available (unlike funding_sd's periods_per_year just above): the fix-round
-        # brief named five specific broken filters and max_abs_funding_apr was not
-        # one of them, so this stays as found. See the fix-round report's
-        # "concerns" section -- it is now visibly inconsistent with funding_sd's
-        # interval-aware annualisation for the same hourly-funding candidate, and
-        # is worth revisiting.
-        'funding_apr': funding_rate * 3 * 365 * 100.0,
+        # Fix round 2: now uses the SAME periods_per_year as funding_sd just above,
+        # instead of hardcoding the platform-default 8h/3-per-day interval for
+        # every symbol regardless of is_hourly_funding. Round 1 left this
+        # inconsistent -- flagged in its own report as "worth revisiting" -- and it
+        # was inert in round 1's live evidence only because exclude_hourly_funding
+        # already excludes every hourly-funding symbol before funding_apr's value
+        # would matter. That made it a trap, not a non-issue: the moment
+        # exclude_hourly_funding is switched off, an hourly-funding symbol's
+        # funding_apr would be understated by roughly 8x (3/day vs. the correct
+        # 24/day) with no test catching it. Fixed now rather than left as found.
+        'funding_apr': funding_rate * periods_per_year * 100.0,
         'funding_sd': funding_sd,
         'ann_vol_pct': ann_vol_pct,
         'efficiency_ratio': efficiency_ratio,
