@@ -146,8 +146,8 @@ CREATE INDEX IF NOT EXISTS universe_member_version_idx
 
 COMMENT ON TABLE universe_member IS
     'One row per interval, never an intervals[] array: tier is a property of '
-    '(listing, interval). XYZ:GOLD is Tier C at 4h with 629 bars and unusable at 1d '
-    'with 106.';
+    '(listing, interval). XYZ:GOLD is Tier A at 4h with 1547 bars and Tier C at 1d '
+    'with 259.';
 COMMENT ON COLUMN universe_member.bar_count IS
     'Stored, not derived at read time. Comes from the Phase 5 coverage report, which '
     'makes the tier auditable rather than asserted and turns Tier C -> A promotion '

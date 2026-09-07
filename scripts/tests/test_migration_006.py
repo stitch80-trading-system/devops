@@ -194,3 +194,145 @@ def test_active_universe_excludes_non_active_versions(clean):
             'VALUES (%s, %s, %s, %s, %s)', (draft, lid, '1d', 'A', 2554))
         cur.execute('SELECT count(*) FROM active_universe')
         assert cur.fetchone()[0] == 0
+
+
+def test_instrument_family_ck_rejects_bogus_family(clean):
+    with clean.cursor() as cur:
+        with pytest.raises(psycopg2.errors.CheckViolation):
+            cur.execute(
+                'INSERT INTO instrument (underlying, family, cluster_id, display_name) '
+                "VALUES ('XAG', 'metal', 'standalone:XAG', 'Silver')"
+            )
+
+
+def test_instrument_family_ck_accepts_forex(clean):
+    """forex is the fifth family, seeded only by the four Yahoo-only proxies (DXY, EUR,
+    GBP, JPY -- no venue listing anywhere). A future edit narrowing the constraint back
+    to the venue universe's four families must fail this test loudly."""
+    fx = _instrument(clean, 'DXY', 'forex')
+    with clean.cursor() as cur:
+        cur.execute('SELECT family FROM instrument WHERE id = %s', (fx,))
+        assert cur.fetchone()[0] == 'forex'
+
+
+def test_instrument_underlying_is_unique(clean):
+    _instrument(clean, 'BTC')
+    with pytest.raises(psycopg2.errors.UniqueViolation):
+        _instrument(clean, 'BTC')
+
+
+def test_listing_venue_ck_rejects_unknown_venue(clean):
+    btc = _instrument(clean, 'BTC')
+    with pytest.raises(psycopg2.errors.CheckViolation):
+        _listing(clean, btc, 'BTCUSDT', venue='okx')
+
+
+def test_listing_instrument_id_fk_rejects_missing_instrument(clean):
+    with pytest.raises(psycopg2.errors.ForeignKeyViolation):
+        _listing(clean, 999999, 'GHOST')
+
+
+def test_universe_version_status_ck_rejects_bogus_status(clean):
+    with clean.cursor() as cur:
+        with pytest.raises(psycopg2.errors.CheckViolation):
+            cur.execute("INSERT INTO universe_version (status) VALUES ('published')")
+
+
+def test_universe_version_screener_run_id_fk_rejects_missing_run(clean):
+    with clean.cursor() as cur:
+        with pytest.raises(psycopg2.errors.ForeignKeyViolation):
+            cur.execute(
+                'INSERT INTO universe_version (status, screener_run_id) '
+                "VALUES ('draft', 'ghost-run')"
+            )
+
+
+def test_universe_member_pk_rejects_duplicate_version_listing_interval(clean):
+    """The table's own comment stakes the whole design on one row per interval, never
+    an intervals[] array. The second insert changes tier and bar_count but reuses the
+    same (version_id, listing_id, interval) triple, so a rejection here proves the KEY
+    collides -- not that two identical rows were refused."""
+    btc = _instrument(clean, 'BTC')
+    lid = _listing(clean, btc, 'BTCUSDT')
+    with clean.cursor() as cur:
+        cur.execute("INSERT INTO universe_version (status) VALUES ('draft') RETURNING id")
+        vid = cur.fetchone()[0]
+        cur.execute(
+            'INSERT INTO universe_member (version_id, listing_id, interval, tier, bar_count) '
+            "VALUES (%s, %s, '1d', 'A', 2554)", (vid, lid),
+        )
+        with pytest.raises(psycopg2.errors.UniqueViolation):
+            cur.execute(
+                'INSERT INTO universe_member (version_id, listing_id, interval, tier, bar_count) '
+                "VALUES (%s, %s, '1d', 'B', 9999)", (vid, lid),
+            )
+
+
+def test_universe_member_listing_id_fk_rejects_missing_listing(clean):
+    with clean.cursor() as cur:
+        cur.execute("INSERT INTO universe_version (status) VALUES ('draft') RETURNING id")
+        vid = cur.fetchone()[0]
+        with pytest.raises(psycopg2.errors.ForeignKeyViolation):
+            cur.execute(
+                'INSERT INTO universe_member (version_id, listing_id, interval, tier, bar_count) '
+                "VALUES (%s, 999999, '1d', 'A', 100)", (vid,),
+            )
+
+
+def test_universe_member_version_id_fk_rejects_missing_version(clean):
+    btc = _instrument(clean, 'BTC')
+    lid = _listing(clean, btc, 'BTCUSDT')
+    with clean.cursor() as cur:
+        with pytest.raises(psycopg2.errors.ForeignKeyViolation):
+            cur.execute(
+                'INSERT INTO universe_member (version_id, listing_id, interval, tier, bar_count) '
+                "VALUES (999999, %s, '1d', 'A', 100)", (lid,),
+            )
+
+
+def test_universe_member_cascade_deletes_only_its_own_version(clean):
+    """A single-version fixture would pass even if the cascade deleted every row in the
+    table regardless of version. v2's member must survive v1's deletion."""
+    btc = _instrument(clean, 'BTC')
+    lid = _listing(clean, btc, 'BTCUSDT')
+    with clean.cursor() as cur:
+        cur.execute("INSERT INTO universe_version (status) VALUES ('draft') RETURNING id")
+        v1 = cur.fetchone()[0]
+        cur.execute("INSERT INTO universe_version (status) VALUES ('draft') RETURNING id")
+        v2 = cur.fetchone()[0]
+        cur.executemany(
+            'INSERT INTO universe_member (version_id, listing_id, interval, tier, bar_count) '
+            'VALUES (%s, %s, %s, %s, %s)',
+            [(v1, lid, '1d', 'A', 100), (v2, lid, '1d', 'A', 200)],
+        )
+        cur.execute('DELETE FROM universe_version WHERE id = %s', (v1,))
+        cur.execute('SELECT count(*) FROM universe_member WHERE version_id = %s', (v1,))
+        assert cur.fetchone()[0] == 0
+        cur.execute('SELECT count(*) FROM universe_member WHERE version_id = %s', (v2,))
+        assert cur.fetchone()[0] == 1
+
+
+def test_universe_member_tier_ck_rejects_bogus_tier(clean):
+    btc = _instrument(clean, 'BTC')
+    lid = _listing(clean, btc, 'BTCUSDT')
+    with clean.cursor() as cur:
+        cur.execute("INSERT INTO universe_version (status) VALUES ('draft') RETURNING id")
+        vid = cur.fetchone()[0]
+        with pytest.raises(psycopg2.errors.CheckViolation):
+            cur.execute(
+                'INSERT INTO universe_member (version_id, listing_id, interval, tier, bar_count) '
+                "VALUES (%s, %s, '1d', 'Z', 100)", (vid, lid),
+            )
+
+
+def test_universe_member_bar_count_ck_rejects_negative_bar_count(clean):
+    btc = _instrument(clean, 'BTC')
+    lid = _listing(clean, btc, 'BTCUSDT')
+    with clean.cursor() as cur:
+        cur.execute("INSERT INTO universe_version (status) VALUES ('draft') RETURNING id")
+        vid = cur.fetchone()[0]
+        with pytest.raises(psycopg2.errors.CheckViolation):
+            cur.execute(
+                'INSERT INTO universe_member (version_id, listing_id, interval, tier, bar_count) '
+                "VALUES (%s, %s, '1d', 'A', -1)", (vid, lid),
+            )
