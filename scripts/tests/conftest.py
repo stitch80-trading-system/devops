@@ -23,7 +23,11 @@ SCRIPTS_DIR = pathlib.Path(__file__).resolve().parents[1]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-MIGRATION = pathlib.Path(__file__).resolve().parents[2] / 'docker' / 'init-scripts' / '006-instrument-registry.sql'
+_INIT = pathlib.Path(__file__).resolve().parents[2] / 'docker' / 'init-scripts'
+# Applied in order: 007 references universe_version(id), so 006 must exist first.
+MIGRATIONS = [_INIT / '006-instrument-registry.sql',
+              _INIT / '007-backtest-results.sql']
+MIGRATION = MIGRATIONS[0]      # kept: test_migration_006 reads this name
 
 # No default DSN, ever -- the real password is a 20-character secret in
 # docker/.env (TIMESCALEDB_PASSWORD), which is git-ignored precisely so it is never
@@ -54,7 +58,8 @@ def scratch_db():
     conn = psycopg2.connect(dsn)
     conn.autocommit = True
     with conn.cursor() as cur:
-        cur.execute(MIGRATION.read_text())
+        for m in MIGRATIONS:
+            cur.execute(m.read_text())
     yield conn
     conn.close()
     with admin.cursor() as cur:
