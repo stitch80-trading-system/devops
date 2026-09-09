@@ -145,10 +145,15 @@ SINK_ROW_FLOOR_FRACTION = 0.80
 # partition and never falls. Measured on the ATR-x__EMR verification replay --
 # p0 256750/256751, p1 168377/168378, p2 217621/217622, every LAG 1, with the
 # staging table already converged. (The first review round saw the same thing,
-# "the sink's consumer lag fall to 3", and read it as noise.) Two offsets of
-# slack per partition, so a run of consecutive trailing control batches cannot
-# cause a false timeout either -- six offsets against ~642k messages cannot hide
-# a short read, and the ROW FLOOR is what actually guards against one.
+# "the sink's consumer lag fall to 3", and read it as noise.)
+#
+# sink_consumed_all spends this as `expected_partitions * SINK_CONTROL_SLACK_PER_PARTITION`
+# against the SUMMED lag across all partitions -- a pooled budget, not a
+# per-partition cap. Worst case, one partition could sit the WHOLE pool behind
+# while every other partition is exactly caught up, and still pass: on the
+# 3-partition case that pool is six offsets against ~642k messages, which still
+# cannot hide a short read, and the ROW FLOOR is what actually guards against
+# one regardless of how the slack is spent.
 #
 # The engine's own INPUT group needs no such slack and is given none: the hist.*
 # and proxy.* topics are written by the plain, non-transactional loaders, and
@@ -190,7 +195,7 @@ ENGINE_LOG_KEEP_LINES = 400
 
 
 # A poll loop makes ~18 CLI calls per replay and there are 90 replays, so a
-# single transient `docker exec` hiccup must not abort a 2.4-hour sweep. It must
+# single transient `docker exec` hiccup must not abort a ~5-hour sweep. It must
 # also never be read as a number -- so a failed probe resets the stability
 # counter and retries, and three CONSECUTIVE failures raise.
 TOLERATED_POLL_FAILURES = 3
@@ -315,11 +320,16 @@ def _kafka_run(*args):
 def _kafka(*args):
     """Run a Kafka CLI inside kafka-connect and return stdout, raising on failure.
 
-    Both halves matter. The return code catches a dead container or a bad
-    argument. The stdout scan catches the nastier case: kafka-consumer-groups
-    exits 0 while printing "Error: Consumer group 'x' does not exist." to
-    STDOUT (verified against this cluster), so a return-code check alone would
-    still let a missing group parse as an empty, zero-lag result.
+    Only the return code is checked here -- a dead container or a bad argument
+    both come back non-zero. This function does NOT scan stdout for an embedded
+    error message. kafka-consumer-groups is known to exit 0 while printing
+    "Error: Consumer group 'x' does not exist." to STDOUT (verified against
+    this cluster), but that class of problem is each caller's own job:
+    parse_group_describe marks a '-' field incomplete rather than reading it as
+    zero, and parse_get_offsets raises on a line it cannot parse as
+    topic:partition:offset. A caller that must read an "expected" message off
+    stdout itself -- delete_consumer_group, delete_topic -- uses _kafka_run
+    directly instead of this function.
     """
     result = _kafka_run(*args)
     if result.returncode != 0:
@@ -429,21 +439,30 @@ def input_total():
 
 
 def group_consumed_all(progress, expected_total, expected_partitions):
-    """True only when a group has consumed EVERY message it was supposed to.
+    """True only when the group's broker-side position is fully caught up:
+    assigned exactly expected_partitions partitions, complete (no '-' fields),
+    summed CURRENT-OFFSET equal to expected_total, and summed LAG zero.
 
-    LAG == 0 is not sufficient and never was. It cannot distinguish
+    LAG == 0 alone is not sufficient. It cannot rule out "has only been
+    assigned some of the input topics" -- the engine subscribes by regex and
+    discovers topics on a metadata refresh, so an early settle can show lag 0
+    over a partial assignment. Requiring progress.partitions ==
+    expected_partitions and current == expected_total closes that gap.
 
-      - "consumed everything", from
-      - "had nothing to consume" -- a group restarting on committed offsets
-        that already sit at end-of-log, which is exactly what a SIGTERM'd
-        previous attempt leaves behind, and
-      - "has only been assigned some of the input topics" -- the engine
-        subscribes by regex and discovers topics on a metadata refresh, so an
-        early settle can show lag 0 over a partial assignment.
-
-    Requiring the summed CURRENT-OFFSET to equal a total measured at runtime,
-    over exactly the expected partition count, is the floor LAG alone cannot
-    provide. progress is None (group absent) => False, never "caught up".
+    What this predicate does NOT guarantee, despite appearances: CURRENT-OFFSET
+    is an absolute, broker-side committed position, not a count of what THIS
+    run consumed. A group that resumed from an already-advanced commit and read
+    only the remaining tail -- or one restarting on committed offsets that
+    already sat at end-of-log, exactly what a SIGTERM'd previous attempt leaves
+    behind, and so read nothing at all this run -- reaches the very same
+    (current == expected_total, lag == 0) state as a group that read everything
+    from scratch. This function cannot tell those apart. The zero-new-output
+    extreme is caught by the caller's `off > 0` guard in wait_for_replay; a
+    resume that produces SOME but not all of the expected output is caught by
+    the sink row floor in wait_for_sink, which is sized off input_total() --
+    the full input, measured independently -- rather than off this run's
+    possibly-short output topic. progress is None (group absent) => False,
+    never "caught up".
     """
     return (progress is not None
             and progress.complete
@@ -516,6 +535,28 @@ def best_effort(label, fn, *args, **kwargs):
         return None
 
 
+def retry_once(label, fn, *args, **kwargs):
+    """Run fn(*args, **kwargs); if it raises, retry it ONE more time before
+    giving up.
+
+    For a strict, non-best-effort call sitting on the critical path, where a
+    persistent failure must still abort the run but a single transient
+    `docker exec` hiccup, controller move or TimeoutException must not --
+    matching the tolerance TOLERATED_POLL_FAILURES already gives the poll
+    loops below. Used on cleanup_topics' pre-replay call in main(): unlike the
+    finally block's cleanup, that call is not best_effort, and until this fix
+    had no tolerance at all -- a single transient failure at key 60 of 89
+    would have killed an unattended ~5-hour sweep. Only one retry: a SECOND
+    consecutive failure is left to raise, on the view that a cluster still
+    failing after a retry is genuinely unusable and the run should stop.
+    """
+    try:
+        return fn(*args, **kwargs)
+    except Exception as exc:                                # noqa: BLE001
+        print(f'    WARNING: {label} failed, retrying once: {exc}', flush=True)
+        return fn(*args, **kwargs)
+
+
 def is_sweep_topic(name):
     """True for a topic this driver owns and may delete.
 
@@ -580,14 +621,27 @@ def _wait_for_topics_gone(names, poll=2, ceiling=60):
 
 def cleanup_topics(app_id, out_topic, wait_gone=False):
     """
-    Reset a replay identity completely: its consumer group, its output topic,
-    and every internal topic Kafka Streams created for it.
+    Reset a replay identity completely: its output topic, every internal topic
+    Kafka Streams created for it, and its consumer group.
 
-    The consumer-group delete is the part that was missing and that made a
-    single failure permanent. Kafka Streams uses application.id as its consumer
-    group id, and those offsets live broker-side on the INPUT topics -- so they
-    survive `rm -rf` of the state dir, survive deleting the output topic, and
-    survive this function's topic deletes. See the module docstring's point 1.
+    Topics are deleted BEFORE the group, and every deletion this call can
+    attempt IS attempted, even when an earlier one raises. Topic deletion is
+    what reclaims the disk -- a leaked output topic runs ~2-3 GB at ~642k
+    records -- so it must never sit gated behind the group delete. A
+    GroupNotEmptyException out of delete_consumer_group is realistic here:
+    after proc.kill() a group member lingers until the session timeout, and
+    that alone must not skip every topic delete the way it used to. Failures
+    from any step are collected and re-raised TOGETHER, once everything that
+    could be attempted has been; a persistent failure anywhere -- including the
+    group, still the poisoned-identity defect the module docstring's point 1
+    describes -- still raises. This is tolerance for ordering and for one-off
+    transients (see retry_once, used on the pre-replay call in main()), not a
+    return to swallowing errors.
+
+    Kafka Streams uses application.id as its consumer group id, and those
+    offsets live broker-side on the INPUT topics -- so they survive `rm -rf` of
+    the state dir, survive deleting the output topic, and survive this
+    function's other topic deletes. See the module docstring's point 1.
 
     A Streams app also creates its own topics -- at minimum
     {app_id}-indicator-state-backtest-changelog for the indicator state store
@@ -598,14 +652,42 @@ def cleanup_topics(app_id, out_topic, wait_gone=False):
     exactly because nothing ever deleted anything but the named out_topic.
 
     Called BEFORE every replay (wait_gone=True, so the engine never races a
-    still-deleting topic) and again in the finally.
+    still-deleting topic) and again in the finally, best-effort there.
     """
-    deleted = delete_consumer_group(app_id)
+    errors = []
+
     names = {out_topic}
-    names.update(n for n in list_topics() if n.startswith(f'{app_id}-'))
-    gone = [n for n in sorted(names) if delete_topic(n)]
+    try:
+        names.update(n for n in list_topics() if n.startswith(f'{app_id}-'))
+    except Exception as exc:                                # noqa: BLE001
+        errors.append(exc)
+
+    gone = []
+    for name in sorted(names):
+        try:
+            if delete_topic(name):
+                gone.append(name)
+        except Exception as exc:                            # noqa: BLE001
+            errors.append(exc)
+
     if wait_gone and gone:
-        _wait_for_topics_gone(gone)
+        try:
+            _wait_for_topics_gone(gone)
+        except Exception as exc:                            # noqa: BLE001
+            errors.append(exc)
+
+    deleted = False
+    try:
+        deleted = delete_consumer_group(app_id)
+    except Exception as exc:                                # noqa: BLE001
+        errors.append(exc)
+
+    if errors:
+        raise KafkaCommandError(
+            f'cleanup_topics({app_id!r}) hit {len(errors)} failure(s) -- every '
+            f'attemptable deletion was still attempted: ' +
+            '; '.join(str(e) for e in errors)[:800])
+
     return deleted, gone
 
 
@@ -1122,15 +1204,20 @@ def main():
         # broker-side consumer group as well as its topics, which is what makes
         # a retry of a failed key actually idempotent -- without it the retry
         # resumes at end-of-log, reads nothing, and burns the full 1800s
-        # ceiling, forever.
-        cleanup_topics(app_id, out_topic, wait_gone=True)
+        # ceiling, forever. Not best_effort, unlike the finally block's cleanup
+        # below -- a leftover identity here would poison this key's replay
+        # before it even starts -- but retry_once gives it one retry so a
+        # single transient CLI failure costs a retry, not the whole unattended
+        # sweep. See retry_once's docstring.
+        retry_once(f'cleanup_topics({app_id!r})', cleanup_topics, app_id, out_topic,
+                   wait_gone=True)
         subprocess.run(['rm', '-rf', state_dir], check=False)
 
         # flush=True on every progress line below -- stdout is fully
         # block-buffered when redirected to a file/pipe (confirmed while
         # smoke-testing: a killed run's log had none of these lines even
         # though it had been running for minutes), and a live 90-replay sweep
-        # over ~2.4 hours needs its progress visible as it happens, not only
+        # over ~5 hours needs its progress visible as it happens, not only
         # once the whole thing exits or crashes.
         print(f'[{n}/{len(keys)}] {key} — starting', flush=True)
         env = replay_env(app_id, state_dir, out_topic, mode, thr, toggles)

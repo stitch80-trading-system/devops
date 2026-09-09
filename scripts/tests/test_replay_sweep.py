@@ -273,6 +273,138 @@ def test_cleanup_topics_deletes_the_consumer_group(monkeypatch):
     assert 'enriched.klines.backtest' not in deleted_topics
 
 
+# ---------------------------------------------------------------------------
+# IMPORTANT (fix round 2): cleanup_topics must not gate topic deletion behind
+# the group delete, and one failure must not skip every other deletion.
+# ---------------------------------------------------------------------------
+
+def test_cleanup_topics_deletes_topics_before_the_group(monkeypatch):
+    """Topic deletion is what reclaims the disk -- a leaked output topic is
+    ~2-3 GB at ~642k records -- so it must run before, not behind, the group
+    delete, which is realistically the one that raises (GroupNotEmptyException
+    right after proc.kill(), while a member lingers to its session timeout)."""
+    order = []
+    monkeypatch.setattr(replay_sweep, 'list_topics', lambda: [
+        'phase7-K-indicator-state-backtest-changelog'])
+    monkeypatch.setattr(replay_sweep, 'delete_topic',
+                        lambda t: order.append(('topic', t)) or True)
+    monkeypatch.setattr(replay_sweep, 'delete_consumer_group',
+                        lambda g: order.append(('group', g)) or True)
+    monkeypatch.setattr(replay_sweep, '_wait_for_topics_gone', lambda n, **k: True)
+
+    replay_sweep.cleanup_topics('phase7-K', 'enriched.klines.backtest.p7.K', wait_gone=True)
+
+    assert [kind for kind, _ in order] == ['topic', 'topic', 'group']
+
+
+def test_cleanup_topics_attempts_topic_deletes_even_when_the_group_delete_fails(monkeypatch):
+    """The bug this closes: delete_consumer_group ran FIRST and raised, so the
+    topic deletes -- the ones that actually reclaim disk -- were skipped
+    entirely. A persistent group failure must still raise (it is the
+    poisoned-identity defect the module docstring's point 1 describes), but
+    every topic that CAN be deleted must be attempted first."""
+    deleted_topics = []
+    monkeypatch.setattr(replay_sweep, 'list_topics', lambda: [
+        'phase7-K-indicator-state-backtest-changelog'])
+    monkeypatch.setattr(replay_sweep, 'delete_topic',
+                        lambda t: deleted_topics.append(t) or True)
+
+    def raise_group_not_empty(g):
+        raise replay_sweep.KafkaCommandError(f'GroupNotEmptyException: {g}')
+
+    monkeypatch.setattr(replay_sweep, 'delete_consumer_group', raise_group_not_empty)
+
+    with pytest.raises(replay_sweep.KafkaCommandError):
+        replay_sweep.cleanup_topics('phase7-K', 'enriched.klines.backtest.p7.K')
+
+    assert set(deleted_topics) == {'enriched.klines.backtest.p7.K',
+                                   'phase7-K-indicator-state-backtest-changelog'}
+
+
+def test_cleanup_topics_attempts_every_topic_delete_even_when_one_fails(monkeypatch):
+    """Symmetric case: the OLD code's `[n for n in sorted(names) if
+    delete_topic(n)]` list comprehension aborted at the first failing delete,
+    so a single bad topic delete skipped every remaining topic AND the group.
+    Every deletion that can be attempted must still be attempted."""
+    attempted_topics, deleted_groups = [], []
+    monkeypatch.setattr(replay_sweep, 'list_topics', lambda: [
+        'phase7-K-indicator-state-backtest-changelog'])
+
+    def flaky_delete_topic(name):
+        attempted_topics.append(name)
+        if name == 'enriched.klines.backtest.p7.K':
+            raise replay_sweep.KafkaCommandError(f'timed out deleting {name}')
+        return True
+
+    monkeypatch.setattr(replay_sweep, 'delete_topic', flaky_delete_topic)
+    monkeypatch.setattr(replay_sweep, 'delete_consumer_group',
+                        lambda g: deleted_groups.append(g) or True)
+
+    with pytest.raises(replay_sweep.KafkaCommandError):
+        replay_sweep.cleanup_topics('phase7-K', 'enriched.klines.backtest.p7.K')
+
+    assert set(attempted_topics) == {'enriched.klines.backtest.p7.K',
+                                     'phase7-K-indicator-state-backtest-changelog'}
+    assert deleted_groups == ['phase7-K']
+
+
+def test_retry_once_tolerates_a_single_transient_failure():
+    """The pre-replay cleanup_topics call in main() is not best_effort, so a
+    single transient docker exec hiccup must cost this call a retry, not the
+    whole unattended ~5-hour sweep."""
+    calls = []
+
+    def flaky(app_id):
+        calls.append(app_id)
+        if len(calls) == 1:
+            raise replay_sweep.KafkaCommandError('transient docker exec hiccup')
+        return 'ok'
+
+    assert replay_sweep.retry_once('cleanup', flaky, 'phase7-K') == 'ok'
+    assert calls == ['phase7-K', 'phase7-K']
+
+
+def test_retry_once_raises_after_a_persistent_failure():
+    """A cluster still failing after one retry is genuinely unusable -- the
+    run must abort, not retry forever."""
+    calls = []
+
+    def always_fails(app_id):
+        calls.append(app_id)
+        raise replay_sweep.KafkaCommandError('cluster is unusable')
+
+    with pytest.raises(replay_sweep.KafkaCommandError):
+        replay_sweep.retry_once('cleanup', always_fails, 'phase7-K')
+    assert calls == ['phase7-K', 'phase7-K']
+
+
+def test_retry_once_lets_a_transient_cleanup_topics_failure_succeed_on_retry(monkeypatch):
+    """The composed case, matching exactly how main() calls this on the
+    pre-replay path: a transient failure inside cleanup_topics itself (which
+    still raises -- it does not swallow) costs the call one retry via
+    retry_once, and the second attempt's success is what main() sees."""
+    list_topics_calls = []
+
+    def flaky_list_topics():
+        list_topics_calls.append(1)
+        if len(list_topics_calls) == 1:
+            raise replay_sweep.KafkaCommandError('docker exec: connection reset')
+        return []
+
+    monkeypatch.setattr(replay_sweep, 'list_topics', flaky_list_topics)
+    monkeypatch.setattr(replay_sweep, 'delete_topic', lambda t: True)
+    monkeypatch.setattr(replay_sweep, 'delete_consumer_group', lambda g: True)
+    monkeypatch.setattr(replay_sweep, '_wait_for_topics_gone', lambda n, **k: True)
+
+    deleted, gone = replay_sweep.retry_once(
+        'cleanup_topics', replay_sweep.cleanup_topics, 'phase7-K',
+        'enriched.klines.backtest.p7.K', wait_gone=True)
+
+    assert deleted is True
+    assert gone == ['enriched.klines.backtest.p7.K']
+    assert len(list_topics_calls) == 2
+
+
 def test_sweep_topic_predicate_never_matches_the_real_topics():
     assert not replay_sweep.is_sweep_topic('enriched.klines')
     assert not replay_sweep.is_sweep_topic('enriched.klines.backtest')
