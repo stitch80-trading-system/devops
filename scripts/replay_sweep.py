@@ -1,19 +1,26 @@
 """
 Drives the Phase 7 engine replays.
 
-Stage A measured one replay at 69 s over 719,510 input messages, so 89 remaining
-replays come to roughly 2.4 hours sequentially. The existing 640,826-row dataset
-is already the NONE x E,M,R cell.
+The full grid is 90 config keys (6 regime-filter configs x 15 non-empty entry
+subsets), so a default run is 90 sequential replays; --skip-baseline drops the
+NONE-x__EMR cell (already materialised as the 640,826-row
+enriched_klines_backtest dataset) and runs the remaining 89.
+
+Budget ~3.5 minutes per key, so ~5 hours for a full sweep -- NOT the ~2.4 hours
+Stage A's 69 s replay timing implied, because Stage A timed only the first half.
+Measured end to end on ATR-x__EMR: 113 s for the engine to consume all 719,510
+input messages and settle its output topic, then ~78 s more for the sink to load
+640,818 staging rows, export them and tear itself down.
 
 Each replay writes to its OWN throwaway topic. Both sink connectors bind exact
 topic names (enriched.klines, enriched.klines.backtest) rather than regexes, so
 a throwaway topic is never consumed and the real table cannot be polluted.
 
-Per replay: run, wait for completion, export signals, delete the topic. 89
-topics at ~642k records each would be tens of GB against 67 GB free, so the
-topic goes as soon as its signals are out. Candles are identical across replays
--- the input never changes -- so they are exported ONCE, via the Step 6 bash
-recipe (docker exec psql \\COPY), not through this module.
+Per replay: clean the identity, run, wait for completion, export signals, delete
+the topic. 90 topics at ~642k records each would be tens of GB against 67 GB
+free, so the topic goes as soon as its signals are out. Candles are identical
+across replays -- the input never changes -- so they are exported ONCE, via the
+Step 6 bash recipe (docker exec psql \\COPY), not through this module.
 
 Config override mechanism -- verified against
 trading-data-processing-core/src/main/resources/application.conf and the
@@ -35,14 +42,46 @@ generated start script before writing replay_env:
 
 Do not add ${?...} lines to application.conf for these -- that would be an
 engine change, which this plan forbids.
+
+WHY THIS FILE IS SO DEFENSIVE
+-----------------------------
+Every downstream Phase 7 task reads these exports, and each replay's output
+topic is DELETED once exported: a short or missing export is unrecoverable
+without a 90-minute-plus re-run, and would not surface until the whole analysis
+already rested on it. Two failure modes make "looks like it worked" the default
+rather than the exception, and both are guarded against explicitly:
+
+  1. Kafka Streams uses application.id AS its consumer group id, and those
+     committed offsets live BROKER-side in __consumer_offsets, on the INPUT
+     topics. They survive `rm -rf` of the state dir (local RocksDB only), they
+     survive cleanup_topics (which deletes the OUTPUT topic and {app_id}-*
+     internal topics), and they survive deleting and recreating the output
+     topic. A restart under an application.id whose group sits at end-of-log
+     resumes at end-of-log, reads nothing, and produces nothing -- while LAG
+     correctly reads 0, because the group genuinely IS caught up. Worse, this
+     is self-inflicted and self-reinforcing: the driver's own shutdown() sends
+     SIGTERM, which COMMITS, so every failure path poisons the exact identity
+     it just failed on, and the resume logic re-runs exactly those keys. Hence
+     delete_consumer_group, called before AND after every replay, and a
+     startup hygiene pass over anything left behind by a hard kill.
+
+  2. LAG == 0 cannot distinguish "consumed everything" from "had nothing to
+     consume" or from "has only been assigned some of the 222 input topics"
+     (the subscription is a regex, and topics are discovered on a metadata
+     refresh). Every completion check here therefore asserts a FLOOR against a
+     total measured at runtime, never a ceiling alone: see group_consumed_all,
+     wait_for_sink's row floor, and check_export.
 """
 import argparse
+import collections
+import csv
 import itertools
 import json
 import os
 import pathlib
 import subprocess
 import time
+import typing
 
 TOGGLES = ('R', 'M', 'E', 'V')
 
@@ -64,13 +103,68 @@ CONNECT_HOST = 'localhost:8083'        # Kafka Connect REST API, from the host
 # sink rather than reimplementing its Avro field-rename map by hand.
 SOURCE_SINK = 'enriched-klines-backtest-sink'
 STAGING_TABLE = 'enriched_klines_backtest_staging'
+REAL_TABLE = 'enriched_klines_backtest'
 PSQL_BASE = ('docker', 'exec', 'timescaledb', 'psql', '-U', 'trading', '-d', 'trading_data')
+
+# The backtest flow's input topics, mirroring kafka.backtest-topic-patterns in
+# trading-data-processing-core/src/main/resources/application.conf. The dots are
+# escaped here (the conf's own patterns leave them as regex-any, which is
+# harmless there but sloppy to copy). The TOTAL number of input messages is
+# summed from these at runtime by input_total() rather than hardcoded: the input
+# happens to be fixed at 719,510 today, but a hardcoded constant would silently
+# become wrong the moment anyone backfills more history, and every floor check
+# in this file is derived from that total.
+INPUT_TOPIC_PATTERNS = (r'hist\.binance\.klines\..*',
+                        r'hist\.hyperliquid\.klines\..*',
+                        r'proxy\.yahoo\.klines\..*')
+
+# Topics and consumer groups this driver owns and may delete. The output-topic
+# prefix carries a '.p7.' segment precisely so that the real topics
+# (enriched.klines, enriched.klines.backtest) can never match it; the 'phase7-'
+# prefix covers Kafka Streams' internal topics, which it names by prefixing the
+# application id.
+SWEEP_TOPIC_PREFIXES = ('phase7-', 'enriched.klines.backtest.p7.')
+SWEEP_GROUP_PREFIXES = ('phase7-', 'connect-phase7-sink-')
+
+# Every input candle that clears the engine's indicator warmup produces exactly
+# one output row, and warmup depends on indicator periods, not on which entry
+# toggles are on -- only the ew_signal_* columns vary with the config. Two
+# independent full replays converged on 640,818 deduplicated rows and the real
+# table holds 640,826, both against 719,510 input messages: 89.1%. The floor is
+# set at 80% so that warmup differences between configs cannot trip it, while a
+# materially short run (a resume from mid-input, a partial topic assignment)
+# lands far below it. A ceiling exists too -- the row count can never exceed the
+# topic's message count under upsert semantics -- but a ceiling alone is what
+# let a short-but-plausible export pass as success.
+SINK_ROW_FLOOR_FRACTION = 0.80
+
+# The engine writes its output topic with a TRANSACTIONAL producer, so every
+# partition's log ends with a COMMIT control batch. A control batch occupies an
+# offset but is never handed to a consumer, so a sink that has genuinely read
+# every record still commits one short of the log end: LAG sits at exactly 1 per
+# partition and never falls. Measured on the ATR-x__EMR verification replay --
+# p0 256750/256751, p1 168377/168378, p2 217621/217622, every LAG 1, with the
+# staging table already converged. (The first review round saw the same thing,
+# "the sink's consumer lag fall to 3", and read it as noise.) Two offsets of
+# slack per partition, so a run of consecutive trailing control batches cannot
+# cause a false timeout either -- six offsets against ~642k messages cannot hide
+# a short read, and the ROW FLOOR is what actually guards against one.
+#
+# The engine's own INPUT group needs no such slack and is given none: the hist.*
+# and proxy.* topics are written by the plain, non-transactional loaders, and
+# that group settles at current == log-end exactly (719,510 over 222 partitions,
+# LAG 0, measured).
+SINK_CONTROL_SLACK_PER_PARTITION = 2
 
 # Exact column order the OVERRIDE requires: two leading columns (symbol,
 # interval) beyond the ten the brief listed, because one signals.csv holds all
 # 222 series for a config and later tasks group by symbol and interval.
 # load_signals (Task 2) reads columns by name via csv.DictReader, so the extra
 # leading columns are ignored by it and break nothing.
+EXPORT_COLUMNS = ('symbol', 'interval', 'open_time', 'signal', 'signal_type',
+                  'close', 'sl_strategy', 'sl_pct', 'sl_price', 'sl_atr_price',
+                  'sl_swing_price', 'sl_ribbon_price')
+
 SIGNAL_SELECT = (
     "symbol, interval, open_time, "
     "ew_signal AS signal, ew_signal_type AS signal_type, close, "
@@ -78,6 +172,67 @@ SIGNAL_SELECT = (
     "ew_sl_atr_price AS sl_atr_price, ew_sl_swing_price AS sl_swing_price, "
     "ew_sl_ribbon_price AS sl_ribbon_price"
 )
+
+# One input topic == one series, so a full export covers up to 222 distinct
+# symbol||interval pairs. The floor is deliberately loose: it is here to catch
+# gross breakage (an empty or one-series export, a staging table truncated
+# mid-\copy), NOT to police how selective a config is -- a false failure here
+# would abort a 90-replay sweep, and the exact floors (group CURRENT-OFFSET vs
+# input_total, sink CURRENT-OFFSET vs topic total, the sink row floor) are the
+# checks doing the real work. The ADX-25 x E,M smoke run covered 219 of 222.
+MIN_EXPORT_SERIES_FRACTION = 0.45
+
+# 90 engine logs in one out_dir is unbounded growth for something read only when
+# a replay misbehaves. A SUCCESSFUL replay's log is trimmed to its tail (which
+# carries startup, the last processing lines and the shutdown); a FAILED
+# replay's log is left whole, because that is the one anybody will actually read.
+ENGINE_LOG_KEEP_LINES = 400
+
+
+# A poll loop makes ~18 CLI calls per replay and there are 90 replays, so a
+# single transient `docker exec` hiccup must not abort a 2.4-hour sweep. It must
+# also never be read as a number -- so a failed probe resets the stability
+# counter and retries, and three CONSECUTIVE failures raise.
+TOLERATED_POLL_FAILURES = 3
+
+
+class KafkaCommandError(RuntimeError):
+    """A Kafka CLI invocation failed, or answered something unparseable.
+
+    Exists so that a failure can never be mistaken for a number. The original
+    _kafka() discarded both the return code and stderr, which made every
+    failure indistinguishable from a legitimate zero -- a docker exec failure,
+    a restarted kafka-connect or a broker hiccup all summed to lag 0, i.e. to
+    'consumed everything'.
+    """
+
+
+class PsqlError(RuntimeError):
+    """A psql invocation failed. Distinct from the RuntimeErrors wait_for_sink
+    raises for a genuinely broken connector, which must never be retried away."""
+
+
+class ExportInvalid(RuntimeError):
+    """An exported signals.csv failed validation and must not be trusted."""
+
+
+class GroupProgress(typing.NamedTuple):
+    """A consumer group's committed position, summed across its partitions.
+
+    complete is False when any partition showed '-' for CURRENT-OFFSET or LAG
+    (no committed offset yet, or a rebalance in flight). Unknown is unknown --
+    treating it as zero is what turned a rebalance into a false 'caught up'.
+    """
+    partitions: int
+    current: int
+    lag: int
+    complete: bool
+
+
+class ExportFacts(typing.NamedTuple):
+    header: tuple
+    data_rows: int
+    series: int
 
 
 def entry_subsets():
@@ -104,6 +259,12 @@ def parse_config_key(key):
     mode, thr = left.split('-', 1)
     return mode, (None if thr == 'x' else float(thr.replace('p', '.'))), \
         ','.join(sorted(toggles))
+
+
+def all_config_keys():
+    """The 90 keys the sweep generates, in run order."""
+    return [config_key(m, t, s)
+            for (m, t) in filter_configs() for s in entry_subsets()]
 
 
 def replay_env(app_id, state_dir, out_topic, filter_mode, threshold, toggles):
@@ -142,93 +303,357 @@ def replay_env(app_id, state_dir, out_topic, filter_mode, threshold, toggles):
     return env
 
 
-def _kafka(*args):
+# ---------------------------------------------------------------- Kafka CLI --
+
+def _kafka_run(*args):
+    """Raw runner. Callers that must inspect the return code and the message --
+    deleting something that may legitimately not exist -- use this directly."""
     return subprocess.run(('docker', 'exec', 'kafka-connect') + args,
-                          capture_output=True, text=True).stdout
+                          capture_output=True, text=True)
 
 
-def lag_total(group_id):
-    """LAG is column 6. Column 5 is LOG-END-OFFSET -- summing it yields a
-    'lag' equal to the whole log that never falls.
+def _kafka(*args):
+    """Run a Kafka CLI inside kafka-connect and return stdout, raising on failure.
 
-    group_id is a Kafka consumer group name. Used both for a replay's own
-    Kafka Streams application (group id == app_id) and, in wait_for_sink, for
-    a staging sink connector's consumer group (group id == connect-<name>) --
-    the same LAG-is-column-6 hazard applies to both.
+    Both halves matter. The return code catches a dead container or a bad
+    argument. The stdout scan catches the nastier case: kafka-consumer-groups
+    exits 0 while printing "Error: Consumer group 'x' does not exist." to
+    STDOUT (verified against this cluster), so a return-code check alone would
+    still let a missing group parse as an empty, zero-lag result.
     """
-    out = _kafka('kafka-consumer-groups', '--bootstrap-server', BOOT,
-                 '--describe', '--group', group_id)
-    total = 0
-    for line in out.splitlines()[1:]:
+    result = _kafka_run(*args)
+    if result.returncode != 0:
+        raise KafkaCommandError(
+            f'{args[0]} failed (rc={result.returncode}): '
+            f'{(result.stderr or result.stdout).strip()[:400]}')
+    return result.stdout
+
+
+_REGEX_META = set(r'.^$|()[]{}*+?\\')
+
+
+def literal_topic_regex(topic):
+    """Escape a topic name for kafka-get-offsets' --topic, which takes a REGEX.
+
+    Every topic name here is full of '.', which in a regex matches any
+    character -- an unescaped name would happily match a sibling topic and
+    inflate the total it is supposed to measure. Only the characters Java's
+    Pattern treats as special are escaped; Python's re.escape also escapes '-'
+    and '#', which Java tolerates but which makes the argument harder to read
+    in a log.
+    """
+    return ''.join('\\' + c if c in _REGEX_META else c for c in topic)
+
+
+def parse_group_describe(out):
+    """Parse `kafka-consumer-groups --describe` output into a GroupProgress.
+
+    Columns are GROUP TOPIC PARTITION CURRENT-OFFSET LOG-END-OFFSET LAG
+    CONSUMER-ID HOST CLIENT-ID -- CURRENT-OFFSET is index 3 and LAG is index 5,
+    zero-indexed. Index 4 is LOG-END-OFFSET; summing that as 'lag' yields a
+    number equal to the whole log, which never falls.
+
+    Returns None when the group does not exist or has no assigned partitions.
+    None means "no answer yet", and callers must treat it as such -- never as
+    zero lag.
+    """
+    if 'does not exist' in out:
+        return None
+    partitions = current = lag = 0
+    complete = True
+    for line in out.splitlines():
         parts = line.split()
-        if len(parts) >= 6 and parts[5].isdigit():
-            total += int(parts[5])
-    return total
-
-
-def topic_offset(topic):
-    out = _kafka('kafka-get-offsets', '--bootstrap-server', BOOT, '--topic', topic)
-    return sum(int(l.rsplit(':', 1)[1]) for l in out.splitlines() if ':' in l)
-
-
-def wait_for_replay(proc, app_id, out_topic, poll=5, ceiling=1800):
-    """
-    Completion is lag zero AND a stable output offset. Lag zero alone means the
-    INPUT is consumed, not that the output is flushed: two Stage A runs over
-    identical input gave 642,217 and 642,199 records, the short one stopped 15 s
-    after lag hit zero with 18 records still in the producer pipeline.
-    """
-    start = time.time()
-    stable, last = 0, -1
-    while time.time() - start < ceiling:
-        time.sleep(poll)
-        if proc.poll() is not None:
-            raise RuntimeError(f'engine exited early, rc={proc.returncode}')
-        off = topic_offset(out_topic)
-        if lag_total(app_id) == 0 and off > 0 and off == last:
-            stable += 1
-            if stable >= 3:
-                return time.time() - start, off
+        if len(parts) < 6 or parts[0] == 'GROUP' or not parts[2].isdigit():
+            continue                       # banner, header, or blank line
+        partitions += 1
+        cur, lg = parts[3], parts[5]
+        if cur.isdigit() and lg.isdigit():
+            current += int(cur)
+            lag += int(lg)
         else:
-            stable = 0
-        last = off
-    raise TimeoutError(f'{app_id} did not settle within {ceiling}s')
+            complete = False               # '-' during a rebalance: unknown
+    if partitions == 0:
+        return None
+    return GroupProgress(partitions, current, lag, complete)
 
 
-def shutdown(proc):
-    """SIGTERM and let Kafka Streams flush. Stage A lost 18 records to a
-    kill -9 five seconds behind a SIGTERM."""
-    proc.terminate()
-    try:
-        proc.wait(timeout=60)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+def describe_group(group_id):
+    """GroupProgress for a consumer group, or None if it does not exist yet."""
+    return parse_group_describe(
+        _kafka('kafka-consumer-groups', '--bootstrap-server', BOOT,
+               '--describe', '--group', group_id))
 
 
-def cleanup_topics(app_id, out_topic):
+def parse_get_offsets(out):
+    """`topic:partition:offset` lines -> (total, partitions).
+
+    Raises on a malformed line rather than skipping it: a truncated or
+    error-laden output must not read as a smaller-but-plausible total, since
+    that total is the floor every other check is measured against.
     """
-    Delete the replay's output topic AND every internal topic Kafka Streams
-    created for it. A Streams app creates its own topics too -- at minimum
+    total = partitions = 0
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.rsplit(':', 2)
+        if len(parts) != 3 or not parts[2].isdigit():
+            raise KafkaCommandError(f'unparseable kafka-get-offsets line: {line!r}')
+        total += int(parts[2])
+        partitions += 1
+    return total, partitions
+
+
+def topic_offsets(topic):
+    """(total messages, partitions) for one topic. (0, 0) if it does not exist."""
+    return parse_get_offsets(
+        _kafka('kafka-get-offsets', '--bootstrap-server', BOOT,
+               '--topic', literal_topic_regex(topic)))
+
+
+def input_total():
+    """(total messages, partitions) across every backtest input topic.
+
+    Measured at runtime, deliberately -- see INPUT_TOPIC_PATTERNS. Raises if
+    nothing matched, because a zero total would turn every floor derived from
+    it into a check that always passes.
+    """
+    total, partitions = parse_get_offsets(
+        _kafka('kafka-get-offsets', '--bootstrap-server', BOOT,
+               '--topic', '|'.join(INPUT_TOPIC_PATTERNS)))
+    if partitions == 0:
+        raise KafkaCommandError(
+            f'no input topics matched {INPUT_TOPIC_PATTERNS} -- refusing to run '
+            f'with a zero input total, which would make every floor vacuous')
+    return total, partitions
+
+
+def group_consumed_all(progress, expected_total, expected_partitions):
+    """True only when a group has consumed EVERY message it was supposed to.
+
+    LAG == 0 is not sufficient and never was. It cannot distinguish
+
+      - "consumed everything", from
+      - "had nothing to consume" -- a group restarting on committed offsets
+        that already sit at end-of-log, which is exactly what a SIGTERM'd
+        previous attempt leaves behind, and
+      - "has only been assigned some of the input topics" -- the engine
+        subscribes by regex and discovers topics on a metadata refresh, so an
+        early settle can show lag 0 over a partial assignment.
+
+    Requiring the summed CURRENT-OFFSET to equal a total measured at runtime,
+    over exactly the expected partition count, is the floor LAG alone cannot
+    provide. progress is None (group absent) => False, never "caught up".
+    """
+    return (progress is not None
+            and progress.complete
+            and progress.partitions == expected_partitions
+            and progress.current == expected_total
+            and progress.lag == 0)
+
+
+def sink_consumed_all(progress, topic_total, expected_partitions):
+    """group_consumed_all, tolerant of the trailing transaction control batch.
+
+    Same job -- the sink must have read the WHOLE topic before its row count is
+    believed -- but the output topic is transactional and its last offset on
+    each partition is a control batch a consumer never sees, so exact equality
+    can never be reached. See SINK_CONTROL_SLACK_PER_PARTITION for the measured
+    behaviour this tolerates and why the slack cannot hide a short read.
+
+    Everything else is unchanged, and deliberately so: a sink group that read
+    nothing sits at LAG == topic_total and is rejected here; a sink group that
+    was reset to 'latest' and read nothing sits at LAG 0 with an EMPTY table and
+    is rejected by the row floor in wait_for_sink. Both halves are needed.
+    """
+    if progress is None or not progress.complete:
+        return False
+    slack = expected_partitions * SINK_CONTROL_SLACK_PER_PARTITION
+    return (progress.partitions == expected_partitions
+            and progress.lag <= slack
+            and progress.current >= topic_total - slack)
+
+
+def delete_consumer_group(group_id):
+    """Delete a consumer group's broker-side committed offsets. Idempotent.
+
+    This is the single most important line in the file; see the module
+    docstring's point 1. Returns True if a group was deleted, False if there
+    was nothing to delete (the normal first-run case).
+
+    Note that kafka-consumer-groups --delete exits 0 even when the group did
+    not exist, printing GroupIdNotFoundException to stdout, so the outcome has
+    to be read out of the message rather than the return code. Anything that is
+    neither success nor not-found raises: a --delete that silently failed would
+    hand the next replay a poisoned identity, which is the failure this whole
+    mechanism exists to prevent.
+    """
+    result = _kafka_run('kafka-consumer-groups', '--bootstrap-server', BOOT,
+                        '--delete', '--group', group_id)
+    out = (result.stdout or '') + (result.stderr or '')
+    if 'GroupIdNotFoundException' in out or 'does not exist' in out:
+        return False
+    if result.returncode != 0 or 'could not be deleted' in out or 'Error' in out:
+        raise KafkaCommandError(
+            f'failed to delete consumer group {group_id}: {out.strip()[:400]}')
+    return True
+
+
+def best_effort(label, fn, *args, **kwargs):
+    """Run a cleanup call from a finally block without letting it mask the real
+    exception, but say loudly that it failed rather than swallowing it.
+
+    Cleanup here is strict by design -- a --delete that quietly failed hands the
+    next attempt a poisoned identity -- and strictness inside a finally would
+    replace the actual failure with a cleanup error. Every strict call is also
+    made again, non-best-effort, before the next replay of that key, and
+    startup_hygiene sweeps whatever is still standing at the next invocation.
+    """
+    try:
+        return fn(*args, **kwargs)
+    except Exception as exc:                                # noqa: BLE001
+        print(f'    WARNING: {label} failed: {exc}', flush=True)
+        return None
+
+
+def is_sweep_topic(name):
+    """True for a topic this driver owns and may delete.
+
+    Guards the real topics by construction: 'enriched.klines' and
+    'enriched.klines.backtest' do not start with either prefix, and the
+    comparison is a prefix match, not a substring one.
+    """
+    return any(name.startswith(p) for p in SWEEP_TOPIC_PREFIXES)
+
+
+def is_sweep_group(name):
+    """True for a consumer group this driver owns and may delete.
+
+    Must not match the live 'trading-data-processing-core' group nor the real
+    sinks' 'connect-enriched-klines-sink' / 'connect-enriched-klines-backtest-sink'.
+    """
+    return any(name.startswith(p) for p in SWEEP_GROUP_PREFIXES)
+
+
+def list_topics():
+    return [n.strip() for n in
+            _kafka('kafka-topics', '--bootstrap-server', BOOT, '--list').splitlines()
+            if n.strip()]
+
+
+def list_groups():
+    return [n.strip() for n in
+            _kafka('kafka-consumer-groups', '--bootstrap-server', BOOT,
+                   '--list').splitlines() if n.strip()]
+
+
+def delete_topic(name):
+    """Delete one topic. Idempotent; a topic that no longer exists is not an
+    error, but any OTHER failure is -- a silently failed delete leaks a ~642k
+    record topic against 67 GB of free disk, ninety times over."""
+    result = _kafka_run('kafka-topics', '--bootstrap-server', BOOT,
+                        '--delete', '--topic', name)
+    out = (result.stdout or '') + (result.stderr or '')
+    if result.returncode == 0:
+        return True
+    if 'does not exist' in out or 'UnknownTopicOrPartition' in out:
+        return False
+    raise KafkaCommandError(f'failed to delete topic {name}: {out.strip()[:400]}')
+
+
+def _wait_for_topics_gone(names, poll=2, ceiling=60):
+    """Kafka's topic deletion is asynchronous -- the CLI returns once the
+    deletion is queued, not once the partitions are gone. This driver now
+    deletes a replay's topics BEFORE the replay as well as after (so a retry of
+    a failed key starts genuinely clean), and recreating a topic while its
+    predecessor is still being deleted is a real race. Bounded and
+    best-effort: past the ceiling we let the engine's own create-topic retry
+    deal with it rather than aborting the sweep."""
+    wanted = set(names)
+    start = time.time()
+    while time.time() - start < ceiling:
+        if not wanted & set(list_topics()):
+            return True
+        time.sleep(poll)
+    return False
+
+
+def cleanup_topics(app_id, out_topic, wait_gone=False):
+    """
+    Reset a replay identity completely: its consumer group, its output topic,
+    and every internal topic Kafka Streams created for it.
+
+    The consumer-group delete is the part that was missing and that made a
+    single failure permanent. Kafka Streams uses application.id as its consumer
+    group id, and those offsets live broker-side on the INPUT topics -- so they
+    survive `rm -rf` of the state dir, survive deleting the output topic, and
+    survive this function's topic deletes. See the module docstring's point 1.
+
+    A Streams app also creates its own topics -- at minimum
     {app_id}-indicator-state-backtest-changelog for the indicator state store
     -- named by prefixing the application id, not just the one topic this
     driver chose. Two from an earlier Stage A timing run
     (phase7-stageA-timing[2]-indicator-state-backtest-changelog) were found
     still sitting in the cluster while this driver was being built, leaked
     exactly because nothing ever deleted anything but the named out_topic.
-    Best-effort: a topic that no longer exists is not an error here.
-    """
-    listing = _kafka('kafka-topics', '--bootstrap-server', BOOT, '--list')
-    names = {out_topic}
-    names.update(name for name in listing.splitlines() if name.startswith(f'{app_id}-'))
-    for name in names:
-        _kafka('kafka-topics', '--bootstrap-server', BOOT, '--delete', '--topic', name)
 
+    Called BEFORE every replay (wait_gone=True, so the engine never races a
+    still-deleting topic) and again in the finally.
+    """
+    deleted = delete_consumer_group(app_id)
+    names = {out_topic}
+    names.update(n for n in list_topics() if n.startswith(f'{app_id}-'))
+    gone = [n for n in sorted(names) if delete_topic(n)]
+    if wait_gone and gone:
+        _wait_for_topics_gone(gone)
+    return deleted, gone
+
+
+def startup_hygiene():
+    """Remove anything a previously hard-killed driver left behind. Returns a
+    summary dict of what was removed.
+
+    main()'s finally covers exceptions and Ctrl-C. It does NOT cover SIGTERM or
+    SIGKILL of the driver itself, and death between _connect_put_config and its
+    finally leaves phase7-sink-<key> bound to the shared staging table: the next
+    replay truncates that table and registers a SECOND sink onto it, so two
+    writers race and the row-stability check reads both. Ports 8181/9191 are
+    reused by every replay too, and a BindException on 8181 has already cost
+    this project real time once.
+
+    So: before the first replay, sweep every sink connector, topic and consumer
+    group this driver owns, and say what was found. Deliberately verbose --
+    finding leftovers here is a signal that the previous run died badly.
+    """
+    removed = {'connectors': [], 'topics': [], 'groups': []}
+
+    for name in (_connect_get('/connectors') or []):
+        if name.startswith('phase7-sink-'):
+            _connect_delete(name)
+            _wait_for_connector_gone(name)
+            removed['connectors'].append(name)
+
+    stale_topics = sorted(n for n in list_topics() if is_sweep_topic(n))
+    for name in stale_topics:
+        if delete_topic(name):
+            removed['topics'].append(name)
+    if removed['topics']:
+        _wait_for_topics_gone(removed['topics'])
+
+    for name in sorted(list_groups()):
+        if is_sweep_group(name) and delete_consumer_group(name):
+            removed['groups'].append(name)
+
+    return removed
+
+
+# ------------------------------------------------------------------ Postgres --
 
 def _psql(sql, check=True):
     result = subprocess.run(PSQL_BASE + ('-t', '-A', '-c', sql),
                             capture_output=True, text=True)
     if check and result.returncode != 0:
-        raise RuntimeError(f'psql failed: {result.stderr.strip()}')
+        raise PsqlError(f'psql failed: {result.stderr.strip()}')
     return result.stdout
 
 
@@ -237,36 +662,43 @@ def _table_count(table):
     return int(out.strip() or 0)
 
 
-def ensure_staging_table():
-    """
-    A plain (non-hypertable) table matching enriched_klines_backtest's own
-    columns and primary key -- auto.create/auto.evolve are false on the cloned
-    sink config (matching the source connector), so this table must already
-    exist with the exact column set the Avro rename transform produces, or the
-    sink task dies with "Table is missing fields ... auto-evolution is
-    disabled" (see devops/docker/connect/register-sink.sh's own note on this).
-    Idempotent -- safe to call before every replay.
-    """
-    _psql(
-        f'CREATE TABLE IF NOT EXISTS {STAGING_TABLE} ('
-        'symbol text NOT NULL, interval text NOT NULL, '
-        'open_time timestamptz NOT NULL, close_time timestamptz NOT NULL, '
-        'open numeric NOT NULL, high numeric NOT NULL, low numeric NOT NULL, '
-        'close numeric NOT NULL, base_volume numeric, quote_volume numeric, '
-        'number_of_trades bigint, atr double precision, '
-        'processing_time timestamptz NOT NULL, '
-        'ema_34_high double precision, ema_34_close double precision, '
-        'ema_34_low double precision, ema_8 double precision, ema_21 double precision, '
-        'adx double precision, ew_signal text, ew_signal_type text, '
-        'ew_sl_strategy text, ew_sl_pct double precision, ew_sl_price double precision, '
-        'ew_sl_atr_price double precision, ew_sl_atr_pct double precision, '
-        'ew_sl_swing_price double precision, ew_sl_swing_pct double precision, '
-        'ew_sl_ribbon_price double precision, ew_sl_ribbon_pct double precision, '
-        'ew_tp1_price double precision, ew_tp2_price double precision, '
-        'ew_tp3_price double precision, data_source text, '
-        'PRIMARY KEY (symbol, interval, open_time))'
-    )
+def reset_staging_table():
+    """(Re)create the staging table as an exact structural copy of the real one.
 
+    LIKE, not a hand-written column list: the previous 34-column DDL duplicated
+    enriched_klines_backtest's definition, so any column added to the real table
+    would leave this one silently behind and the sink -- which runs with
+    auto.create=false / auto.evolve=false, matching the source connector -- would
+    die with "Table is missing fields ... auto-evolution is disabled" (see
+    devops/docker/connect/register-sink.sh's note on this).
+
+    Not INCLUDING ALL, though it was the obvious candidate: the real table
+    carries three secondary indexes beyond its primary key, and INCLUDING ALL
+    copies all of them (verified against this database), which would be
+    maintained across ~642k upserts on every one of 90 replays for no benefit --
+    nothing queries this table except one full scan at the end. INCLUDING
+    DEFAULTS INCLUDING CONSTRAINTS takes the exact column set, types and NOT
+    NULLs from the real table, and the explicit three-column primary key is the
+    one index the sink's upsert mode actually requires.
+
+    DROP-then-CREATE rather than CREATE IF NOT EXISTS, so a table left over from
+    an older schema is replaced instead of silently reused. Safe here: this runs
+    at the top of export_signals, after the previous replay's connector has been
+    deleted and confirmed gone, and after startup_hygiene has removed any leak.
+    """
+    _psql(f'DROP TABLE IF EXISTS {STAGING_TABLE}')
+    _psql(staging_table_ddl())
+
+
+def staging_table_ddl():
+    """The CREATE statement reset_staging_table runs. Split out so a test can
+    assert it carries no column list of its own."""
+    return (f'CREATE TABLE {STAGING_TABLE} ('
+            f'LIKE {REAL_TABLE} INCLUDING DEFAULTS INCLUDING CONSTRAINTS, '
+            f'PRIMARY KEY (symbol, interval, open_time))')
+
+
+# ------------------------------------------------------------ Kafka Connect --
 
 def _connect_get(path):
     """Returns the parsed JSON body, or None if Connect isn't ready to answer yet
@@ -322,30 +754,103 @@ def _wait_for_connector_gone(name, poll=2, ceiling=30):
         time.sleep(poll)
 
 
-def wait_for_sink(connector_name, expected_rows, poll=5, ceiling=600):
-    """
-    Same two-part completion PHILOSOPHY as wait_for_replay -- lag zero is not
-    enough on its own -- but NOT the same target. This was tried as an exact
-    match first (row count == expected_rows, the topic's settled offset) and
-    it is wrong: a live smoke run showed the sink's consumer lag fall to 3
-    while the staging table's row count had already been sitting still across
-    two manual checks -- not stuck, converged. Kafka Streams re-emits a
-    corrected value for the same (symbol, interval, open_time) key more than
-    once over a run (that run's topic settled at 642,528 messages; the sink
-    upserted them into 640,818 unique rows), so the sink's final row count is
-    expected to be LESS than expected_rows, not equal to it -- asserting
-    equality spins until the ceiling on every real replay, not just a broken
-    one.
+# ------------------------------------------------------------------ replays --
 
-    So: lag zero AND the row count stable across repeated polls (this is the
-    part that still matters -- lag zero alone means the sink has CONSUMED
-    everything, not that the last batch has been WRITTEN yet). expected_rows
-    is kept only as a sanity ceiling: under upsert semantics the row count can
-    never exceed it, and if it ever did that would be a different, real bug.
+def wait_for_replay(proc, app_id, out_topic, in_total, in_partitions,
+                    poll=5, ceiling=1800):
+    """
+    Completion is: the input FULLY consumed, AND a stable output offset.
+
+    "Fully consumed" is group_consumed_all, not lag zero -- lag zero alone means
+    the group is caught up with whatever it was assigned and wherever it
+    started, which a poisoned or partially-assigned group also satisfies while
+    producing nothing.
+
+    Stability is separate and still necessary: lag zero means the INPUT is
+    consumed, not that the output is flushed. Two Stage A runs over identical
+    input gave 642,217 and 642,199 records; the short one stopped 15 s after lag
+    hit zero with 18 records still in the producer pipeline.
+
+    Returns (seconds, output topic message total, output topic partitions).
+    """
+    start = time.time()
+    stable, last, misses, progress = 0, -1, 0, None
+    while time.time() - start < ceiling:
+        time.sleep(poll)
+        if proc.poll() is not None:
+            raise RuntimeError(f'engine exited early, rc={proc.returncode}')
+        try:
+            off, parts = topic_offsets(out_topic)
+            progress = describe_group(app_id)
+        except KafkaCommandError:
+            misses += 1
+            if misses >= TOLERATED_POLL_FAILURES:
+                raise
+            stable = 0
+            continue
+        misses = 0
+        if group_consumed_all(progress, in_total, in_partitions) and off > 0 and off == last:
+            stable += 1
+            if stable >= 3:
+                return time.time() - start, off, parts
+        else:
+            stable = 0
+        last = off
+    raise TimeoutError(
+        f'{app_id} did not settle within {ceiling}s -- last output offset {last}, '
+        f'group {progress} against {in_total} messages over {in_partitions} '
+        f'input partitions')
+
+
+def shutdown(proc):
+    """SIGTERM and let Kafka Streams flush. Stage A lost 18 records to a
+    kill -9 five seconds behind a SIGTERM.
+
+    Idempotent -- safe to call twice, which matters now that the happy path
+    shuts the engine down before the export and the finally shuts it down again.
+    The kill is followed by wait(): without it the driver would move on to the
+    next replay without confirming the JVM is dead, and every replay rebinds the
+    same HEALTH_PORT 8181 and METRICS_PORT 9191.
+    """
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=30)
+
+
+def wait_for_sink(connector_name, topic_total, topic_partitions, row_floor,
+                  poll=5, ceiling=600):
+    """
+    Three conditions, where the original had one and a half.
+
+    1. The sink's consumer group has consumed the WHOLE output topic --
+       sink_consumed_all against the settled topic offset, not lag zero. A
+       fresh sink group that read nothing also reports lag zero.
+    2. The staging table's row count is stable across repeated polls. Lag zero
+       means the sink has CONSUMED everything, not that the last batch has been
+       WRITTEN.
+    3. The row count sits between a FLOOR and a ceiling. The ceiling was
+       already here and is nearly free: under upsert semantics the row count can
+       never exceed the topic's message count, because Kafka Streams re-emits a
+       corrected value for the same (symbol, interval, open_time) key more than
+       once over a run (one run's topic settled at 642,528 messages, which the
+       sink upserted into 640,818 unique rows -- so asserting EQUALITY here
+       spins until the ceiling on every healthy replay, which is why it is a
+       ceiling and not a target).
+
+       The FLOOR is the new part and the one that matters: a ceiling is
+       satisfied by any smaller number, so a partial replay produced a
+       short-but-plausible table, passed every check, and was exported and
+       recorded as success. See SINK_ROW_FLOOR_FRACTION for where the floor
+       comes from.
     """
     group = f'connect-{connector_name}'
     start = time.time()
-    stable, last = 0, -1
+    stable, last, misses = 0, -1, 0
     while time.time() - start < ceiling:
         time.sleep(poll)
         status = _connect_get(f'/connectors/{connector_name}/status')
@@ -356,44 +861,143 @@ def wait_for_sink(connector_name, expected_rows, poll=5, ceiling=600):
                 if task.get('state') == 'FAILED':
                     raise RuntimeError(
                         f'{connector_name} task failed: {task.get("trace", "")[:500]}')
-        n = _table_count(STAGING_TABLE)
-        if n > expected_rows:
+        try:
+            n = _table_count(STAGING_TABLE)
+            progress = describe_group(group)
+        except (KafkaCommandError, PsqlError):
+            misses += 1
+            if misses >= TOLERATED_POLL_FAILURES:
+                raise
+            stable = 0
+            continue
+        misses = 0
+        if n > topic_total:
             raise RuntimeError(
                 f'{connector_name} staging table has {n} rows, more than the '
-                f'{expected_rows} the topic ever received -- should be '
+                f'{topic_total} the topic ever received -- should be '
                 f'impossible under upsert semantics')
-        if lag_total(group) == 0 and n > 0 and n == last:
+        if sink_consumed_all(progress, topic_total, topic_partitions) and n > 0 and n == last:
             stable += 1
             if stable >= 3:
+                if n < row_floor:
+                    raise RuntimeError(
+                        f'{connector_name} settled at {n} staging rows, below the '
+                        f'{row_floor} floor -- the replay was short, not complete')
                 return n
         else:
             stable = 0
         last = n
     raise TimeoutError(
         f'{connector_name} sink did not settle within {ceiling}s '
-        f'(last count {last}, topic offset was {expected_rows})')
+        f'(last count {last}, topic held {topic_total} messages over '
+        f'{topic_partitions} partitions)')
 
 
-def export_signals(topic, dest_path, key, expected_rows):
+# ------------------------------------------------------------------ exports --
+
+def read_export(path):
+    """Read an exported signals.csv into the facts check_export judges."""
+    with open(path, newline='') as fh:
+        reader = csv.reader(fh)
+        try:
+            header = tuple(next(reader))
+        except StopIteration:
+            return ExportFacts((), 0, 0)
+        series, rows = set(), 0
+        for row in reader:
+            if not row:
+                continue
+            rows += 1
+            if len(row) >= 2:
+                series.add((row[0], row[1]))
+    return ExportFacts(header, rows, len(series))
+
+
+def check_export(facts, max_series):
+    """Raise ExportInvalid unless the export looks like a real, full export.
+
+    The resume logic keys off a file's existence, and the output topic is
+    deleted straight after the export, so an export that is short but
+    syntactically fine is the worst possible outcome: it is skipped forever and
+    every downstream number rests on it. Header, row floor and series coverage
+    are all checked; see MIN_EXPORT_SERIES_FRACTION on why the coverage floor is
+    loose rather than tight.
+    """
+    if facts.header != EXPORT_COLUMNS:
+        raise ExportInvalid(
+            f'export header is {facts.header!r}, expected {EXPORT_COLUMNS!r}')
+    if facts.data_rows < 1:
+        raise ExportInvalid('export has a header and no data rows')
+    floor = max(1, int(max_series * MIN_EXPORT_SERIES_FRACTION))
+    if facts.series < floor:
+        raise ExportInvalid(
+            f'export covers {facts.series} symbol||interval series, below the '
+            f'{floor} floor ({max_series} exist)')
+    if facts.series > max_series:
+        raise ExportInvalid(
+            f'export covers {facts.series} series, more than the {max_series} '
+            f'input topics -- the staging table held rows from somewhere else')
+    return facts
+
+
+def finalize_export(host_tmp, dest_path, max_series):
+    """Validate a freshly copied export and move it into place atomically.
+
+    os.replace is atomic within a directory, so a crash leaves either no
+    signals.csv or a complete, validated one -- never a partial file that the
+    resume logic's exists() check would skip over forever. A file that fails
+    validation is deleted rather than left as debris for a later run to trust.
+    """
+    try:
+        facts = check_export(read_export(host_tmp), max_series)
+    except BaseException:
+        host_tmp.unlink(missing_ok=True)
+        raise
+    os.replace(host_tmp, dest_path)
+    return facts
+
+
+def export_is_valid(path, max_series):
+    """Non-raising form, for deciding whether an existing export may be trusted
+    on resume. A bare Path.exists() would trust a file this function rejects."""
+    try:
+        check_export(read_export(path), max_series)
+        return True
+    except (OSError, ExportInvalid, csv.Error):
+        return False
+
+
+def export_signals(topic, dest_path, key, topic_total, topic_partitions,
+                   row_floor, max_series):
     """
     Option A: register a JDBC sink onto the throwaway topic, writing into a
-    staging table, \\COPY it out, then delete the connector (always, even on
-    failure) and truncate the table.
+    staging table, \\COPY it out, validate it, and only then move it into place.
+    The connector is always deleted afterwards, even on failure.
 
     consumer.override.auto.offset.reset is forced to "earliest": this
-    connector's consumer group is brand new every time, with no committed
-    offset, and it is registered onto a topic that is already fully written --
-    the engine has already shut down by the time this runs. The Kafka Connect
-    worker here sets no consumer.auto.offset.reset override (verified via
-    `docker inspect kafka-connect`), so the framework default of "latest"
-    would apply, and a fresh consumer group defaulting to "latest" against a
-    static topic reads nothing: lag would read 0 on the very first poll and
-    wait_for_sink would report a false "done" with an empty staging table --
-    the identical looks-like-success failure the JAVA_OPTS mechanism above is
-    guarded against.
+    connector's consumer group is deleted just below and is therefore brand new
+    every time, with no committed offset, and it is registered onto a topic
+    that is already fully written -- main() shuts the engine down before
+    calling this. The Kafka Connect worker here sets no
+    consumer.auto.offset.reset override (verified via `docker inspect
+    kafka-connect`), so the framework default of "latest" would apply, and a
+    fresh consumer group defaulting to "latest" against a static topic reads
+    nothing: lag would read 0 on the very first poll and the sink would report a
+    false "done" with an empty staging table.
+
+    The sink's own consumer group is deleted first, for the same reason the
+    engine's is: Kafka Connect does NOT delete a sink connector's consumer group
+    when the connector is deleted, so a retry of the same key would find
+    connect-phase7-sink-<key> already committed at end-of-log and read nothing,
+    with earliest having no effect (auto.offset.reset only applies when there is
+    no committed offset).
+
+    The file is written to signals.csv.tmp, validated there, and moved into
+    place with os.replace, which is atomic within a directory. A crash at any
+    point therefore leaves either no file or a complete, validated one -- never
+    a partial file that the resume logic would skip over forever.
     """
-    ensure_staging_table()
-    _psql(f'TRUNCATE {STAGING_TABLE}')
+    reset_staging_table()
 
     base = _connect_get(f'/connectors/{SOURCE_SINK}/config')
     if base is None:
@@ -407,22 +1011,51 @@ def export_signals(topic, dest_path, key, expected_rows):
     # base may carry a stale "name" from the fetched connector; the PUT URL's
     # name is authoritative but keep the body's name field consistent with it.
 
+    delete_consumer_group(f'connect-{name}')
+    host_tmp = dest_path.with_name(dest_path.name + '.tmp')
     try:
         _connect_put_config(name, config)
-        wait_for_sink(name, expected_rows)
+        rows = wait_for_sink(name, topic_total, topic_partitions, row_floor)
 
-        tmp = f'/tmp/p7_signals_{name}.csv'
-        _psql(
-            f"\\copy (SELECT {SIGNAL_SELECT} FROM {STAGING_TABLE} "
-            f"WHERE ew_signal IS NOT NULL ORDER BY symbol, interval, open_time) "
-            f"TO '{tmp}' CSV HEADER"
-        )
-        subprocess.run(['docker', 'cp', f'timescaledb:{tmp}', str(dest_path)], check=True)
-        subprocess.run(['docker', 'exec', 'timescaledb', 'rm', '-f', tmp], check=False)
+        container_tmp = f'/tmp/p7_signals_{name}.csv'
+        try:
+            _psql(
+                f"\\copy (SELECT {SIGNAL_SELECT} FROM {STAGING_TABLE} "
+                f"WHERE ew_signal IS NOT NULL ORDER BY symbol, interval, open_time) "
+                f"TO '{container_tmp}' CSV HEADER"
+            )
+            subprocess.run(['docker', 'cp', f'timescaledb:{container_tmp}',
+                            str(host_tmp)], check=True)
+            facts = finalize_export(host_tmp, dest_path, max_series)
+        except BaseException:
+            host_tmp.unlink(missing_ok=True)
+            raise
+        finally:
+            subprocess.run(['docker', 'exec', 'timescaledb', 'rm', '-f', container_tmp],
+                           check=False)
+        return rows, facts
     finally:
         _connect_delete(name)
         _wait_for_connector_gone(name)
-        _psql(f'TRUNCATE {STAGING_TABLE}', check=False)
+        best_effort(f'delete consumer group connect-{name}',
+                    delete_consumer_group, f'connect-{name}')
+        _psql(f'DROP TABLE IF EXISTS {STAGING_TABLE}', check=False)
+
+
+def trim_engine_log(path, keep=ENGINE_LOG_KEEP_LINES):
+    """Trim a successful replay's engine log to its tail. Streams the file
+    through a bounded deque rather than reading it whole -- these can run to
+    hundreds of thousands of lines."""
+    try:
+        with open(path, errors='replace') as fh:
+            tail = collections.deque(fh, maxlen=keep)
+        if len(tail) < keep:
+            return
+        with open(path, 'w') as fh:
+            fh.write(f'[trimmed to the last {keep} lines by replay_sweep]\n')
+            fh.writelines(tail)
+    except OSError:
+        pass
 
 
 def main():
@@ -436,59 +1069,106 @@ def main():
     out_root = pathlib.Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    keys = [config_key(m, t, s)
-            for (m, t) in filter_configs() for s in entry_subsets()]
+    keys = all_config_keys()
     if args.only:
+        # Validated against the keys the driver would itself generate. An
+        # unvalidated --only accepts e.g. NONE-x__ME, which parses to a
+        # perfectly usable config but writes to a non-canonical directory that
+        # a later full sweep neither finds nor replaces -- a stranded cell.
+        if args.only not in set(keys):
+            ap.error(f'--only {args.only!r} is not a config key this driver '
+                     f'generates (e.g. {keys[0]}, {keys[-1]})')
         keys = [args.only]
     elif args.skip_baseline:
         keys = [k for k in keys if k != config_key('NONE', None, 'E,M,R')]
 
+    removed = startup_hygiene()
+    if any(removed.values()):
+        print(f'startup hygiene removed: '
+              f'{len(removed["connectors"])} connector(s) {removed["connectors"]}, '
+              f'{len(removed["topics"])} topic(s), '
+              f'{len(removed["groups"])} consumer group(s) {removed["groups"]}',
+              flush=True)
+    else:
+        print('startup hygiene: nothing left over', flush=True)
+
+    in_total, in_partitions = input_total()
+    row_floor = int(in_total * SINK_ROW_FLOOR_FRACTION)
+    print(f'input: {in_total} messages over {in_partitions} partitions; '
+          f'staging row floor {row_floor}', flush=True)
+
     for n, key in enumerate(keys, 1):
         mode, thr, toggles = parse_config_key(key)
         dest = out_root / key
-        if (dest / 'signals.csv').exists():
-            print(f'[{n}/{len(keys)}] {key} already exported, skipping', flush=True)
-            continue
+        signals = dest / 'signals.csv'
+        if signals.exists():
+            if export_is_valid(signals, in_partitions):
+                print(f'[{n}/{len(keys)}] {key} already exported, skipping', flush=True)
+                continue
+            print(f'[{n}/{len(keys)}] {key} has an export that fails validation '
+                  f'-- re-running it', flush=True)
+
+        now_total, now_partitions = input_total()
+        if (now_total, now_partitions) != (in_total, in_partitions):
+            raise RuntimeError(
+                f'input changed mid-sweep: {in_total} messages over {in_partitions} '
+                f'partitions at start, {now_total} over {now_partitions} now -- '
+                f'exports produced before and after would not be comparable')
+
         app_id = f'phase7-{key}'
         state_dir = f'/tmp/ks-phase7-{key}'
         out_topic = f'enriched.klines.backtest.p7.{key}'
+        # Before, not just after. cleanup_topics deletes this identity's
+        # broker-side consumer group as well as its topics, which is what makes
+        # a retry of a failed key actually idempotent -- without it the retry
+        # resumes at end-of-log, reads nothing, and burns the full 1800s
+        # ceiling, forever.
+        cleanup_topics(app_id, out_topic, wait_gone=True)
         subprocess.run(['rm', '-rf', state_dir], check=False)
 
         # flush=True on every progress line below -- stdout is fully
         # block-buffered when redirected to a file/pipe (confirmed while
         # smoke-testing: a killed run's log had none of these lines even
-        # though it had been running for minutes), and a live 89-replay sweep
+        # though it had been running for minutes), and a live 90-replay sweep
         # over ~2.4 hours needs its progress visible as it happens, not only
         # once the whole thing exits or crashes.
         print(f'[{n}/{len(keys)}] {key} — starting', flush=True)
         env = replay_env(app_id, state_dir, out_topic, mode, thr, toggles)
         # Captured to a file, not DEVNULL: while building this driver, a replay
         # sat idle for 5+ minutes with input lag at 0 but nothing on the output
-        # topic (turned out to be a stale port bind from an unrelated leftover
-        # process, not this driver's bug -- but with stdout/stderr on DEVNULL
-        # there was no way to tell from the outside, and it cost real time to
-        # diagnose blind). One log per config key; not cleaned up automatically
-        # since each is cheap next to a 642k-record replay and useful later.
+        # topic, and with stdout/stderr on DEVNULL there was no way to tell
+        # from the outside. One log per config key, trimmed to its tail once
+        # the replay succeeds (see trim_engine_log) and left whole if it fails.
         engine_log_path = out_root / f'{key}.engine.log'
         with open(engine_log_path, 'w') as engine_log:
             proc = subprocess.Popen([ENGINE], env=env,
                                     stdout=engine_log, stderr=subprocess.STDOUT)
         # Everything from here on must run even if a replay or its export
         # fails -- a leaked connector or topic would corrupt the next replay,
-        # and 89 leaked topics at ~642k records each would exhaust local disk.
+        # 90 leaked topics at ~642k records each would exhaust local disk, and
+        # a surviving consumer group would poison this key's next attempt.
         try:
             # records is the settled TOPIC offset -- every message the engine
-            # produced, including any same-key re-emits. It is passed to
-            # export_signals as a sanity ceiling for the sink's deduplicated
-            # row count, not as the row count's target (see wait_for_sink).
-            secs, records = wait_for_replay(proc, app_id, out_topic)
+            # produced, including any same-key re-emits. It is the sink's
+            # consumption target and the sanity ceiling for its deduplicated
+            # row count, not that row count's target (see wait_for_sink).
+            secs, records, parts = wait_for_replay(
+                proc, app_id, out_topic, in_total, in_partitions)
             print(f'    settled in {secs:.0f}s, {records} records', flush=True)
+            # Shut down BEFORE exporting: it releases HEALTH_PORT 8181 and
+            # METRICS_PORT 9191 and drops this identity's group membership
+            # before a multi-second export, and it freezes the output topic so
+            # the sink's consumption target cannot move under it.
+            shutdown(proc)
             dest.mkdir(parents=True, exist_ok=True)
-            export_signals(out_topic, dest / 'signals.csv', key, records)
-            print(f'    exported {dest / "signals.csv"}', flush=True)
+            rows, facts = export_signals(out_topic, signals, key, records, parts,
+                                         row_floor, in_partitions)
+            print(f'    exported {signals}: {facts.data_rows} signals over '
+                  f'{facts.series} series, from {rows} staging rows', flush=True)
+            trim_engine_log(engine_log_path)
         finally:
             shutdown(proc)
-            cleanup_topics(app_id, out_topic)
+            best_effort(f'cleanup of {app_id}', cleanup_topics, app_id, out_topic)
             subprocess.run(['rm', '-rf', state_dir], check=False)
 
 
