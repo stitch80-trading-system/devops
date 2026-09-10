@@ -36,9 +36,8 @@ _INSERT_SQL = f"INSERT INTO backtest_result ({', '.join(_RESULT_COLUMNS)}) VALUE
 
 def _json_safe(value):
     """
-    Recursively replaces non-finite floats (inf, -inf, nan) with the text
-    tokens Postgres's own float parser already recognises ('Infinity',
-    '-Infinity', 'NaN'); every other value passes through unchanged.
+    Recursively replaces non-finite floats (inf, -inf, nan) with None; every
+    other value passes through unchanged.
 
     analyze.compute_stats legitimately returns profit_factor=float('inf')
     whenever a slice has zero losing trades (gross_loss == 0) -- a correct
@@ -50,21 +49,45 @@ def _json_safe(value):
     hypothetical: it is what the very first real config in the Phase 7 sweep
     (ADX-25p0__ERV) hit on its first insert.
 
-    The replacement is a STRING, not a fabricated numeric sentinel (e.g.
-    999999): both Python's float() and Postgres's ::double precision cast
-    already parse 'Infinity' / '-Infinity' / 'NaN' back to those exact
-    special values, so a reader can still do
-    (metrics->>'profit_factor')::double precision and get the right answer.
-    Not None either -- None/JSON-null is already this schema's convention for
-    "zero trades in this window" (see insert_results' own docstring);
-    conflating "infinitely good" with "no data" would destroy more meaning
-    than a string-typed field costs.
+    None, not a text-token sentinel ('Infinity' / '-Infinity' / 'NaN') --
+    this module's own first fix at this function, corrected here
+    (task-11-brief.md CRITICAL). A string-typed profit_factor round-trips
+    out of Postgres as the Python str 'Infinity', and
+    ema_wave.selection._survives_guards' `math.isfinite(pf)` raises
+    TypeError on a str -- it was written expecting a float or None, never a
+    string, because nothing upstream of it was supposed to produce one. The
+    ~1M rows this sweep produces were not readable by that consumer already
+    in the tree: in one V1-SL/ATR_OFFSET slice alone, 3,345 of 67,407 rows
+    (4.7%) carried the string.
+
+    None is also the RIGHT answer, not just the safe one: report_json.py's
+    _sanitize -- this project's OTHER JSON-boundary sanitizer, applied to the
+    same compute_stats output on its way into a report instead of a row --
+    already maps non-finite floats to None, and its own docstring records why
+    that choice was made deliberately (task-5-6-findings-r1.md I2):
+    allow_nan=False would turn a legitimate no-losing-trades variant into a
+    hard write failure "instead of the honest 'undefined profit factor' that
+    null is." This function now matches that convention rather than
+    inventing a second, incompatible one. selection._survives_guards' own
+    `pf is None` branch exists precisely to consume it: metrics.profit_factor
+    = null reads as "undefined", which is exactly what an all-winners slice's
+    profit factor is.
+
+    This is a different null than metrics = null (the whole JSONB document,
+    already this schema's convention for "zero trades in this window" -- see
+    insert_results' own docstring): a caller excludes that case first, before
+    ever indexing into metrics (selection.py's own `metrics is None` guard
+    runs before its `total`/`profit_factor` guards), so the two nulls are
+    never conflated by anything that reads this column. No information is
+    lost by mapping to None either -- the rows this replaces are exactly the
+    gross_loss == 0 rows (verified 3,345 of 3,345 in that same slice), and
+    gross_loss is stored, as a real finite number, right alongside
+    profit_factor in the same metrics object -- "infinitely good" stays
+    recoverable from there for any caller that needs it.
     """
     if isinstance(value, float):
-        if math.isnan(value):
-            return 'NaN'
-        if math.isinf(value):
-            return 'Infinity' if value > 0 else '-Infinity'
+        if not math.isfinite(value):
+            return None
         return value
     if isinstance(value, dict):
         return {k: _json_safe(v) for k, v in value.items()}
@@ -124,6 +147,34 @@ def close_run(conn, run_id) -> None:
     conn.commit()
 
 
+def distinct_export_keys(conn, run_id) -> set:
+    """
+    The set of (filter_mode, filter_threshold, entry_toggles) tuples actually
+    present in backtest_result for `run_id` -- the DB's own ground truth for
+    which exports landed rows under this run (task-11-brief.md IMPORTANT).
+
+    run_sweep.py's progress file (mark_done/load_progress) is a SECOND source
+    of truth, decoupled from the DB: it only proves an export's commit was
+    attempted and its fsync returned, never that backtest_result agrees. A
+    crash between that commit and the progress-file append, a bug that raised
+    partway through one export, or a stray manual edit could each leave the
+    two disagreeing while the progress file alone still looks complete.
+    run_sweep.py's main() calls this fresh (never trusts a cached value) and
+    compares it against every export discover_exports found on disk
+    (parse_config_key applied to each) before calling close_run -- see
+    check_run_complete there. Every tuple here matches parse_config_key's
+    return shape and order (mode, threshold, toggles) exactly, so the two
+    sets are directly comparable with no reshaping at either call site.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            'SELECT DISTINCT filter_mode, filter_threshold, entry_toggles '
+            'FROM backtest_result WHERE run_id = %s',
+            (run_id,),
+        )
+        return set(cur.fetchall())
+
+
 def insert_results(conn, run_id, rows, page_size=1000) -> int:
     """
     Batches `rows` into backtest_result via one execute_values call. Each row
@@ -148,10 +199,11 @@ def insert_results(conn, run_id, rows, page_size=1000) -> int:
     duplicate silently -- see the module docstring for where idempotency
     actually lives.
 
-    metrics is run through _json_safe (non-finite floats -> text tokens; see
-    that function's docstring for why compute_stats' profit_factor=inf is
-    real, correct output that needs this) and then wrapped in
-    psycopg2.extras.Json(...) for every row, including when it is None:
+    metrics is run through _json_safe (non-finite floats -> None, matching
+    report_json._sanitize's convention; see that function's docstring for why
+    compute_stats' profit_factor=inf is real, correct output that needs this)
+    and then wrapped in psycopg2.extras.Json(...) for every row, including
+    when it is None:
     Json(None) encodes to the SQL string literal 'null', which Postgres casts
     to the JSONB scalar `null` -- a real, non-NULL jsonb value, not a SQL
     NULL. That is what lets a window with zero trades (compute_stats' "no

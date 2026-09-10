@@ -9,6 +9,7 @@ by the actual sweep run (see task-11-report.md's timing section) and by
 results_db's own tests (test_results_db.py) and registry's own tests
 (backtest-analyzer/tests/test_registry.py).
 """
+import subprocess
 from datetime import datetime
 
 import pytest
@@ -191,6 +192,44 @@ def test_build_git_sha_names_both_repos():
     combined = run_sweep.build_git_sha()
     assert combined.startswith('analyzer=')
     assert ' devops=' in combined
+
+
+# ── is_dirty (override m-3: dirtiness must be visible in git_sha) ─────────
+
+def test_is_dirty_false_for_a_non_git_directory(tmp_path):
+    assert run_sweep.is_dirty(tmp_path) is False
+
+
+def test_is_dirty_true_when_there_are_uncommitted_changes(tmp_path):
+    subprocess.run(['git', 'init'], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / 'untracked.txt').write_text('hello')
+    assert run_sweep.is_dirty(tmp_path) is True
+
+
+def test_is_dirty_false_for_a_clean_repo(tmp_path):
+    subprocess.run(['git', 'init'], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(['git', 'config', 'user.email', 'test@example.com'],
+                    cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(['git', 'config', 'user.name', 'Test'],
+                    cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / 'committed.txt').write_text('hello')
+    subprocess.run(['git', 'add', 'committed.txt'], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(['git', 'commit', '-m', 'initial'], cwd=tmp_path, check=True,
+                    capture_output=True)
+    assert run_sweep.is_dirty(tmp_path) is False
+
+
+def test_build_git_sha_marks_a_dirty_repo(monkeypatch):
+    """
+    Pins the actual fold-in point (build_git_sha, not git_sha itself -- see
+    its docstring for why): a repo is_dirty flags True gets a '-dirty' suffix
+    on its half of the combined string.
+    """
+    monkeypatch.setattr(run_sweep, 'git_sha', lambda repo_dir: 'abc1234')
+    monkeypatch.setattr(run_sweep, 'is_dirty',
+                         lambda repo_dir: repo_dir == run_sweep.BACKTEST_ANALYZER_ROOT)
+    combined = run_sweep.build_git_sha()
+    assert combined == 'analyzer=abc1234-dirty devops=abc1234'
 
 
 # ── load_series_registry (registry.lookup + the DB cursor, monkeypatched) ──
@@ -386,3 +425,107 @@ def test_process_export_raises_on_a_series_missing_from_the_registry(tmp_path, m
         run_sweep.process_export(conn=None, run_id=1, export_dir=export_dir,
                                   candles_dir=candles_dir, series_registry={},
                                   split_date=datetime(2025, 3, 28))
+
+
+# ── check_run_complete (IMPORTANT: close_run must trust the DB, not the ───
+# ── progress file) ─────────────────────────────────────────────────────
+
+def test_check_run_complete_is_a_noop_when_keys_match():
+    keys = {('NONE', None, 'E,M,R'), ('ADX', 15.0, 'E')}
+    run_sweep.check_run_complete(keys, keys)  # must not raise
+
+
+def test_check_run_complete_is_a_noop_for_an_empty_run():
+    run_sweep.check_run_complete(set(), set())  # must not raise
+
+
+def test_check_run_complete_raises_loudly_on_a_missing_export():
+    """
+    The core regression this guards: an export discover_exports found on disk
+    (expected) that never landed a matching row in backtest_result (actual) --
+    e.g. a crash mid-export, or a bug that raised past the per-export try --
+    must refuse to close the run, by name.
+    """
+    expected = {('NONE', None, 'E,M,R'), ('ADX', 15.0, 'E')}
+    actual = {('NONE', None, 'E,M,R')}
+    with pytest.raises(RuntimeError, match=r"missing=\[\('ADX', 15\.0, 'E'\)\]"):
+        run_sweep.check_run_complete(expected, actual)
+
+
+def test_check_run_complete_raises_on_an_unexpected_extra_key():
+    """
+    The other direction: a row present in the DB under this run_id that no
+    export discover_exports just found on disk accounts for (e.g. a stale
+    row from a since-renamed config key) is just as much "not verified
+    complete" as a missing one.
+    """
+    expected = {('NONE', None, 'E,M,R')}
+    actual = {('NONE', None, 'E,M,R'), ('ADX', 30.0, 'E,M,R')}
+    with pytest.raises(RuntimeError, match=r"unexpected=\[\('ADX', 30\.0, 'E,M,R'\)\]"):
+        run_sweep.check_run_complete(expected, actual)
+
+
+def test_check_run_complete_names_the_discovered_count_in_the_message():
+    expected = {('NONE', None, 'E,M,R'), ('ADX', 15.0, 'E'), ('ADX', 30.0, 'E,M,R')}
+    actual = set()
+    with pytest.raises(RuntimeError, match=r'the 3 discovered exports'):
+        run_sweep.check_run_complete(expected, actual)
+
+
+def test_main_refuses_to_close_the_run_when_a_discovered_export_has_no_rows(
+        tmp_path, monkeypatch):
+    """
+    End-to-end through main() (registry/DB boundaries monkeypatched, matching
+    this file's own convention -- see module docstring): two exports are
+    discovered on disk, but results_db (faked) reports only one of them ever
+    landed rows. main() must raise rather than call close_run -- proving the
+    WIRING, not just check_run_complete in isolation: a bug that forgot to
+    call it, or computed expected_keys/actual_keys wrong, would slip past
+    the unit tests above but not this one.
+    """
+    _write_export(tmp_path, 'NONE-x__EMR', [
+        'AAA,1d,2024-01-02 00:00:00+00,BUY,EMA21_CONFLUENCE,100.0,ATR_OFFSET,5.0,95.0,95.0,92.0,97.0\n',
+    ])
+    _write_export(tmp_path, 'ADX-15p0__E', [
+        'AAA,1d,2024-01-02 00:00:00+00,BUY,EMA21_CONFLUENCE,100.0,ATR_OFFSET,5.0,95.0,95.0,92.0,97.0\n',
+    ])
+    _write_candles(tmp_path, [('AAA', '1d')])
+
+    no_cost_listing = run_sweep.registry.Listing(
+        underlying='TEST', venue='binance', wire_symbol='TEST', family='crypto',
+        cluster_id=None, fee_bps=0.0, funding_apr=0.0, funding_sd=0.0,
+        is_primary=True, costs_modelled=False,
+    )
+
+    class _FakeConn:
+        """process_export calls conn.commit() for real (results_db itself is
+        faked below); main()'s own `finally` calls conn.close() no matter
+        what -- both need to be harmless no-ops for a fake connection."""
+
+        def commit(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(run_sweep.registry, 'store_provenance',
+                         lambda: {'store': 'postgres', 'universe_version_id': 1})
+    monkeypatch.setattr(run_sweep, 'load_series_registry',
+                         lambda conn: {('AAA', '1d'): ('A', no_cost_listing)})
+    monkeypatch.setattr(run_sweep.registry_db, 'connect', lambda dsn: _FakeConn())
+    monkeypatch.setattr(run_sweep.results_db, 'open_run', lambda *a, **k: 1)
+    monkeypatch.setattr(run_sweep.results_db, 'delete_export_rows', lambda *a, **k: 0)
+    monkeypatch.setattr(run_sweep.results_db, 'insert_results',
+                         lambda conn, run_id, rows: len(rows))
+    # Only ONE of the two discovered exports' keys made it into the DB,
+    # per results_db -- exactly the gap this check exists to catch.
+    monkeypatch.setattr(run_sweep.results_db, 'distinct_export_keys',
+                         lambda conn, run_id: {('NONE', None, 'E,M,R')})
+    closed = []
+    monkeypatch.setattr(run_sweep.results_db, 'close_run',
+                         lambda conn, run_id: closed.append(run_id))
+
+    with pytest.raises(RuntimeError, match='refusing to close the run'):
+        run_sweep.main(['--exports', str(tmp_path), '--split-date', '2025-03-28',
+                         '--run-uid', 'test-incomplete'])
+    assert closed == [], 'close_run must not be called when the DB disagrees with discovery'

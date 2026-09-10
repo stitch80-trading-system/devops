@@ -84,14 +84,16 @@ SIGNALS_FILENAME = 'signals.csv'
 
 def data_source_for_venue(venue: str) -> str:
     """
-    'proxy' for yahoo (Tier B/C stand-ins carrying no real costs), 'venue'
-    otherwise (binance/hyperliquid). Mirrors registry.lookup()'s own two
-    branches: the proxy branch is unconditionally costs_modelled=False, the
-    venue branch unconditionally True -- so this is the one bit active_universe
-    already carries (venue) that tells the two apart before lookup() is even
-    called.
+    Re-exports registry.data_source_for_venue -- see its docstring for the
+    rule ('proxy' for yahoo, 'venue' otherwise) and for why it lives there
+    now (task-11-brief.md m-2). Kept as a name in THIS module, rather than
+    every call site importing registry directly, only because
+    load_series_registry below already calls it as a bare name and
+    test_run_sweep.py already pins that contract; the classification itself
+    is written in exactly one place, so this and ema_wave.sweep._row's
+    'data_source' column can no longer independently drift apart.
     """
-    return 'proxy' if venue == 'yahoo' else 'venue'
+    return registry.data_source_for_venue(venue)
 
 
 def load_series_registry(conn) -> dict:
@@ -204,7 +206,7 @@ def stamp_export_fields(rows, run_id, filter_mode, filter_threshold, entry_toggl
 
 
 def process_export(conn, run_id, export_dir: Path, candles_dir: Path,
-                    series_registry: dict, split_date: datetime) -> int:
+                   series_registry: dict, split_date: datetime) -> int:
     """
     One export directory -> every backtest_result row for its 222 series,
     written as one delete-then-insert transaction. Returns the row count
@@ -235,7 +237,7 @@ def process_export(conn, run_id, export_dir: Path, candles_dir: Path,
             tier, listing = resolved
             candles_path = candles_dir / f'{filename_safe_symbol(symbol)}_{interval}.csv'
             rows = sweep_one(signals_path, str(candles_path), symbol, interval,
-                              listing, split_date, tier)
+                             listing, split_date, tier)
             all_rows.extend(rows)
 
         stamp_export_fields(all_rows, run_id, filter_mode, filter_threshold, entry_toggles)
@@ -279,10 +281,28 @@ def git_sha(repo_dir: Path):
     failing the whole run over."""
     try:
         result = subprocess.run(['git', 'rev-parse', '--short', 'HEAD'], cwd=str(repo_dir),
-                                 capture_output=True, text=True, check=True)
+                                capture_output=True, text=True, check=True)
         return result.stdout.strip()
     except Exception:
         return None
+
+
+def is_dirty(repo_dir: Path) -> bool:
+    """
+    True if `repo_dir` has uncommitted changes -- `git status --porcelain`
+    non-empty. Tracked, staged, AND untracked changes all count: any of them
+    means the code that actually ran is not exactly what git_sha(repo_dir)
+    names. False, never a guess, if the check itself can't run (not a git
+    repo, git not on PATH, etc.) -- mirrors git_sha's own best-effort stance
+    (task-11-brief.md m-3): provenance is best-effort, never worth failing
+    the whole run over.
+    """
+    try:
+        result = subprocess.run(['git', 'status', '--porcelain'], cwd=str(repo_dir),
+                                capture_output=True, text=True, check=True)
+        return bool(result.stdout.strip())
+    except Exception:
+        return False
 
 
 def build_git_sha() -> str:
@@ -290,31 +310,83 @@ def build_git_sha() -> str:
     backtest_run.git_sha is a single free-text column, and Phase 7's numbers
     depend on code in BOTH repos (the analyzer logic in backtest-analyzer,
     the orchestration/DB layer here), so recording only one would leave the
-    other's version to guesswork."""
+    other's version to guesswork.
+
+    Each sha carries a '-dirty' suffix when that repo has uncommitted changes
+    (is_dirty) -- task-11-brief.md m-3: before this, a run against
+    uncommitted code recorded a git_sha indistinguishable from a run against
+    the commit it names, so backtest_run had no way to flag it. git_sha()
+    itself is left alone (still a plain short hex sha -- its own tests, and
+    any other caller, depend on that shape); dirtiness is folded in only
+    here, at the one call site that builds the free-text provenance column.
+    """
     a = git_sha(BACKTEST_ANALYZER_ROOT) or 'unknown'
+    if is_dirty(BACKTEST_ANALYZER_ROOT):
+        a += '-dirty'
     d = git_sha(DEVOPS_ROOT) or 'unknown'
+    if is_dirty(DEVOPS_ROOT):
+        d += '-dirty'
     return f'analyzer={a} devops={d}'
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
-                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--exports', required=True,
-                         help='Directory holding the config-key export dirs plus candles/')
+                        help='Directory holding the config-key export dirs plus candles/')
     parser.add_argument('--split-date', required=True,
-                         help='YYYY-MM-DD. Parsed to a naive datetime here -- trade `time` '
-                              'values are naive datetimes (analyze.parse_time), and comparing '
-                              'one to a string raises TypeError deep inside window_stats.')
+                        help='YYYY-MM-DD. Parsed to a naive datetime here -- trade `time` '
+                             'values are naive datetimes (analyze.parse_time), and comparing '
+                             'one to a string raises TypeError deep inside window_stats.')
     parser.add_argument('--run-uid', required=True,
-                         help='backtest_run.run_uid. Reusing the same value resumes that run '
-                              '(open_run is idempotent by run_uid) rather than starting a new one.')
+                        help='backtest_run.run_uid. Reusing the same value resumes that run '
+                             '(open_run is idempotent by run_uid) rather than starting a new one.')
     parser.add_argument('--progress-file', default=None,
-                         help='Defaults to <exports>/.sweep-progress-<run-uid>.txt')
+                        help='Defaults to <exports>/.sweep-progress-<run-uid>.txt')
     parser.add_argument('--only', action='append', default=None, metavar='CONFIG_KEY',
-                         help='Restrict to this config key (repeatable). For timing/smoke runs; '
-                              'never marks the run finished (see main()).')
+                        help='Restrict to this config key (repeatable). For timing/smoke runs; '
+                             'never marks the run finished (see main()).')
     parser.add_argument('--dsn', default=None, help='Defaults to REGISTRY_DSN')
     return parser.parse_args(argv)
+
+
+def check_run_complete(expected_keys, actual_keys) -> None:
+    """
+    Raises RuntimeError, loudly, unless `actual_keys` (results_db.
+    distinct_export_keys' return for this run) exactly matches
+    `expected_keys` (parse_config_key applied to every export
+    discover_exports found on disk). A no-op when they match -- the caller
+    then proceeds to close_run.
+
+    task-11-brief.md IMPORTANT: close_run used to fire whenever main()'s loop
+    exited without --only, regardless of how many exports were actually
+    discovered or how many rows actually landed. The progress file
+    (mark_done/load_progress) is a SECOND source of truth, decoupled from the
+    DB, that only proves an export's commit was attempted and its fsync
+    returned -- never that backtest_result agrees. A run could be stamped
+    finished while silently missing an export (a crash between commit and
+    mark_done, a bug that raised partway through one export's processing, a
+    stray manual DELETE). This makes the DB -- queried fresh by the caller via
+    distinct_export_keys, never trusted from a file -- the one thing that may
+    decide whether the run gets closed, at the cost of one query.
+
+    Symmetric, not one-directional: `missing` (expected but absent from the
+    DB -- the failure mode above) is checked, but so is `unexpected`
+    (present in the DB under this run_id but not among the exports just
+    discovered -- e.g. a stale row left by a since-renamed or since-removed
+    config key). A run carrying rows discover_exports can no longer account
+    for is just as much "not what was verified complete" as a missing one.
+    """
+    if actual_keys == expected_keys:
+        return
+    missing = expected_keys - actual_keys
+    unexpected = actual_keys - expected_keys
+    raise RuntimeError(
+        'refusing to close the run: backtest_result does not match the '
+        f'{len(expected_keys)} discovered exports -- missing={sorted(missing)!r} '
+        f'unexpected={sorted(unexpected)!r}. The DB is the source of truth for '
+        'completeness; investigate the gap and re-run before closing.'
+    )
 
 
 def main(argv=None) -> int:
@@ -322,7 +394,7 @@ def main(argv=None) -> int:
     exports_root = Path(args.exports).resolve()
     split_date = parse_split_date(args.split_date)
     progress_path = (Path(args.progress_file) if args.progress_file
-                      else exports_root / f'.sweep-progress-{args.run_uid}.txt')
+                     else exports_root / f'.sweep-progress-{args.run_uid}.txt')
 
     provenance = registry.store_provenance()
     print(f'registry_store = {provenance["store"]!r} '
@@ -352,7 +424,7 @@ def main(argv=None) -> int:
             missing = wanted - {d.name for d in export_dirs}
             if missing:
                 raise RuntimeError(f'--only named config key(s) not found under {exports_root}: '
-                                    f'{sorted(missing)}')
+                                   f'{sorted(missing)}')
 
         done = load_progress(progress_path)
         total_rows = 0
@@ -364,7 +436,7 @@ def main(argv=None) -> int:
                 continue
             t0 = time.monotonic()
             n = process_export(conn, run_id, export_dir, candles_dir, series_registry,
-                                split_date)
+                               split_date)
             elapsed = time.monotonic() - t0
             total_rows += n
             print(f'[{i}/{len(export_dirs)}] {config_key}: {n} rows in {elapsed:.1f}s',
@@ -375,6 +447,12 @@ def main(argv=None) -> int:
             # An --only-restricted invocation is explicitly partial (a timing
             # or smoke run over a subset) and must never mark the run as
             # finished -- only a pass over the full discovered export set does.
+            # Before stamping finished_at, verify against the DB itself
+            # (never the progress file) that every discovered export actually
+            # landed rows under this run -- see check_run_complete.
+            expected_keys = {replay_sweep.parse_config_key(d.name) for d in export_dirs}
+            actual_keys = results_db.distinct_export_keys(conn, run_id)
+            check_run_complete(expected_keys, actual_keys)
             results_db.close_run(conn, run_id)
             print('run marked finished', file=sys.stderr)
 

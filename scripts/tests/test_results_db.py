@@ -13,6 +13,9 @@ import psycopg2.extensions
 import pytest
 
 import results_db
+# backtest-analyzer/ema_wave/selection.py; bare import resolved via
+# conftest.py's EMA_WAVE_DIR sys.path insertion.
+import selection
 
 EXPORT = dict(filter_mode='NONE', filter_threshold=None, entry_toggles='E,M,R')
 
@@ -167,7 +170,7 @@ def test_none_metrics_survive_as_jsonb_null_not_sql_null(scratch_db):
     assert metrics is None  # psycopg2 decodes the jsonb scalar `null` back to Python None
 
 
-def test_infinite_profit_factor_is_stored_as_a_text_token_and_round_trips(scratch_db):
+def test_infinite_profit_factor_is_stored_as_jsonb_null_not_a_text_token(scratch_db):
     """
     analyze.compute_stats returns profit_factor=float('inf') whenever a slice
     has zero losing trades (gross_loss == 0) -- a real, correct analyzer
@@ -175,13 +178,22 @@ def test_infinite_profit_factor_is_stored_as_a_text_token_and_round_trips(scratc
     ADX-25p0__ERV sweep hit on its first insert. psycopg2.extras.Json uses
     json.dumps, which happily emits the bare token `Infinity` -- valid Python/
     JS, NOT valid JSON per RFC 8259 -- and Postgres's jsonb parser rejects it
-    outright (InvalidTextRepresentation: Token "Infinity" is invalid). Fixed
-    by storing the TEXT token 'Infinity' (a JSON string), which both
-    Postgres's ::double precision cast and Python's float() already parse
-    back to the same special value -- not a fabricated numeric sentinel, and
-    not None (None/JSON-null already means "zero trades in this window";
-    conflating "infinitely good" with "no data" would be a worse loss of
-    meaning than a string-typed field).
+    outright (InvalidTextRepresentation: Token "Infinity" is invalid).
+
+    Originally fixed by storing the TEXT token 'Infinity' (a JSON string).
+    task-11-brief.md CRITICAL: that was the wrong replacement -- a string-typed
+    profit_factor round-trips out of Postgres as the Python str 'Infinity',
+    and ema_wave.selection._survives_guards' `math.isfinite(pf)` raises
+    TypeError on a str, so the ~1M rows this sweep produces were not readable
+    by the consumer already in the tree (see
+    test_infinite_profit_factor_round_trips_through_results_db_and_survives_guards
+    below for the actual boundary). Fixed for real by mapping to None instead,
+    matching report_json._sanitize's own convention for the same non-finite-
+    float problem (see _json_safe's docstring for the full reasoning) --
+    metrics.profit_factor = null reads as "undefined", which selection.py's
+    `pf is None` guard already existed to consume, and is a different null
+    than metrics itself being None ("no data" -- see
+    test_none_metrics_survive_as_jsonb_null_not_sql_null above).
     """
     run_id = _open(scratch_db, 't-infinite-pf')
     metrics = {'profit_factor': float('inf'), 'total': 5, 'avg_loss': 0.0}
@@ -189,10 +201,11 @@ def test_infinite_profit_factor_is_stored_as_a_text_token_and_round_trips(scratc
     results_db.insert_results(scratch_db, run_id, rows)
     scratch_db.commit()
     with scratch_db.cursor() as cur:
-        cur.execute('SELECT metrics FROM backtest_result WHERE run_id = %s', (run_id,))
-        got = cur.fetchone()[0]
-    assert got['profit_factor'] == 'Infinity'
-    assert float(got['profit_factor']) == float('inf')
+        cur.execute('SELECT metrics, metrics::text FROM backtest_result WHERE run_id = %s',
+                    (run_id,))
+        got, raw_text = cur.fetchone()
+    assert got['profit_factor'] is None
+    assert '"profit_factor": null' in raw_text  # a real JSONB null, not the string "Infinity"
     assert got['total'] == 5 and got['avg_loss'] == 0.0  # untouched fields round-trip normally
 
 
@@ -206,8 +219,46 @@ def test_negative_infinity_and_nan_are_also_sanitized_and_nested(scratch_db):
     with scratch_db.cursor() as cur:
         cur.execute('SELECT metrics FROM backtest_result WHERE run_id = %s', (run_id,))
         got = cur.fetchone()[0]
-    assert got == {'a': '-Infinity', 'b': 'NaN', 'c': 3.5,
-                    'nested': {'d': 'Infinity', 'e': [1.0, 'Infinity']}}
+    assert got == {'a': None, 'b': None, 'c': 3.5, 'nested': {'d': None, 'e': [1.0, None]}}
+
+
+def test_infinite_profit_factor_round_trips_through_results_db_and_survives_guards(scratch_db):
+    """
+    Task 11 CRITICAL finding, the actual boundary test: neither this file's
+    own stored-form assertions (Python floats in, a DB row's shape checked)
+    nor test_selection.py's guard tests (in-memory Python floats/None, never
+    touching a DB) cross the seam where results_db writes and selection.py
+    reads -- which is exactly how the old 'Infinity'-string bug survived both
+    suites while breaking the real sweep. This test inserts a row with an
+    infinite profit_factor through results_db, reads it back for real, and
+    feeds the ACTUAL stored-and-reread metrics dict into
+    selection._survives_guards.
+
+    Under the old behaviour, `got['profit_factor']` comes back as the Python
+    str 'Infinity', and `math.isfinite('Infinity')` raises TypeError inside
+    the guard -- selection.py could not even evaluate this row, let alone
+    rank it. Under the fix, it comes back as None, which
+    `pf is None or not math.isfinite(pf)`'s first clause consumes cleanly:
+    the guard correctly EXCLUDES the row (an all-winners slice has no real
+    profit factor to rank on), without raising -- the same "infinite PF is
+    unrankable" outcome guard 6 always intended, reached the correct way.
+    """
+    run_id = _open(scratch_db, 't-infinite-pf-guard')
+    metrics = {'profit_factor': float('inf'), 'total': 50,
+               'gross_profit': 1000.0, 'gross_loss': 0.0}
+    # eval_window='train', capital_eligible=True and variant='V1-SL' are
+    # _row()'s own defaults -- exactly what _survives_guards' other checks
+    # require, so this row's only relevant question is the profit_factor one.
+    original_row = _row(eval_window='train', metrics=metrics)
+    results_db.insert_results(scratch_db, run_id, _stamp([original_row], **EXPORT))
+    scratch_db.commit()
+
+    with scratch_db.cursor() as cur:
+        cur.execute('SELECT metrics FROM backtest_result WHERE run_id = %s', (run_id,))
+        stored_metrics = cur.fetchone()[0]
+
+    row_from_db = dict(original_row, metrics=stored_metrics)
+    assert selection._survives_guards(row_from_db, min_trades=20) is False
 
 
 def test_1000_rows_insert_in_one_statement(scratch_db):
@@ -312,3 +363,43 @@ def test_delete_export_rows_is_scoped_to_its_own_run(scratch_db):
                     'ORDER BY run_id', (run_a, run_b))
         remaining = cur.fetchall()
     assert remaining == [(run_b, 'B')]
+
+
+# ── distinct_export_keys ─────────────────────────────────────────────────
+
+def test_distinct_export_keys_reflects_what_was_actually_inserted(scratch_db):
+    """
+    Task 11 IMPORTANT finding: close_run must not fire on the progress
+    file's say-so alone. distinct_export_keys is the DB-side half of the
+    fix -- the ground truth run_sweep.check_run_complete compares against
+    discover_exports' own output before allowing close_run to run.
+    """
+    run_id = _open(scratch_db, 't-distinct-keys')
+    results_db.insert_results(scratch_db, run_id,
+                               _stamp([_row(symbol='A')], filter_mode='NONE',
+                                      filter_threshold=None, entry_toggles='E,M,R'))
+    results_db.insert_results(scratch_db, run_id,
+                               _stamp([_row(symbol='B')], filter_mode='ADX',
+                                      filter_threshold=15.0, entry_toggles='E'))
+    scratch_db.commit()
+    assert results_db.distinct_export_keys(scratch_db, run_id) == {
+        ('NONE', None, 'E,M,R'), ('ADX', 15.0, 'E'),
+    }
+
+
+def test_distinct_export_keys_of_a_run_with_no_rows_is_empty(scratch_db):
+    run_id = _open(scratch_db, 't-distinct-keys-empty')
+    assert results_db.distinct_export_keys(scratch_db, run_id) == set()
+
+
+def test_distinct_export_keys_is_scoped_to_its_own_run(scratch_db):
+    run_a = _open(scratch_db, 't-dek-scope-a')
+    run_b = _open(scratch_db, 't-dek-scope-b')
+    results_db.insert_results(scratch_db, run_a, _stamp([_row(symbol='A')], **EXPORT))
+    results_db.insert_results(scratch_db, run_b,
+                               _stamp([_row(symbol='B')], filter_mode='ADX',
+                                      filter_threshold=30.0, entry_toggles='E,M,R'))
+    scratch_db.commit()
+    assert results_db.distinct_export_keys(scratch_db, run_a) == {
+        (EXPORT['filter_mode'], EXPORT['filter_threshold'], EXPORT['entry_toggles']),
+    }
