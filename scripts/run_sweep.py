@@ -137,6 +137,23 @@ def discover_exports(exports_root: Path):
     return export_dirs, candles_dir
 
 
+def filename_safe_symbol(symbol: str) -> str:
+    """
+    Some storage_symbols carry a colon -- XYZ:AAPL, XYZ:GOLD, XYZ:XYZ100, 19 of
+    the 222 series in the live registry -- valid in the `symbol` CSV column and
+    in active_universe.storage_symbol verbatim, but not in the exported candle
+    FILENAMES: /tmp/p7-exports/candles/ carries XYZ_AAPL_1d.csv, not
+    XYZ:AAPL_1d.csv (verified against the real Phase 7 export -- the engine
+    sweep's own export step already applies this substitution when naming
+    files, though not when writing the symbol column's data). This mirrors
+    that convention for candle-path lookups and for this module's own
+    per-series signal temp files, so a series' (symbol, interval) key -- used
+    for the registry cache, for DB rows, everywhere except an actual path on
+    disk -- always keeps the real, unmodified symbol.
+    """
+    return symbol.replace(':', '_')
+
+
 def split_signals_by_series(signals_csv_path, out_dir: Path) -> dict:
     """
     Groups one export's merged signals.csv by its own symbol/interval columns,
@@ -148,7 +165,8 @@ def split_signals_by_series(signals_csv_path, out_dir: Path) -> dict:
     by column name via csv.DictReader, so the two extra columns are simply
     ignored downstream rather than needing to be stripped here.
 
-    Returns {(symbol, interval): path_str}.
+    Returns {(symbol, interval): path_str}, keyed by the real (unmodified)
+    symbol -- see filename_safe_symbol for why the FILE on disk may differ.
     """
     with open(signals_csv_path, newline='') as f:
         reader = csv.DictReader(f)
@@ -159,7 +177,7 @@ def split_signals_by_series(signals_csv_path, out_dir: Path) -> dict:
 
     paths = {}
     for (symbol, interval), rows in by_series.items():
-        out_path = out_dir / f'{symbol}_{interval}.csv'
+        out_path = out_dir / f'{filename_safe_symbol(symbol)}_{interval}.csv'
         with open(out_path, 'w', newline='') as out:
             writer = csv.DictWriter(out, fieldnames=fieldnames)
             writer.writeheader()
@@ -215,7 +233,7 @@ def process_export(conn, run_id, export_dir: Path, candles_dir: Path,
                     f'row -- registry and export are out of sync.'
                 )
             tier, listing = resolved
-            candles_path = candles_dir / f'{symbol}_{interval}.csv'
+            candles_path = candles_dir / f'{filename_safe_symbol(symbol)}_{interval}.csv'
             rows = sweep_one(signals_path, str(candles_path), symbol, interval,
                               listing, split_date, tier)
             all_rows.extend(rows)

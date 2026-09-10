@@ -20,6 +20,8 @@ run_sweep.py is the only caller. Its resumability strategy, in full:
     its own docstring), so callers that need idempotency get it from
     delete-then-insert, not from insert_results silently tolerating repeats.
 """
+import math
+
 import psycopg2.extras
 
 _RESULT_COLUMNS = (
@@ -30,6 +32,45 @@ _RESULT_COLUMNS = (
 )
 
 _INSERT_SQL = f"INSERT INTO backtest_result ({', '.join(_RESULT_COLUMNS)}) VALUES %s"
+
+
+def _json_safe(value):
+    """
+    Recursively replaces non-finite floats (inf, -inf, nan) with the text
+    tokens Postgres's own float parser already recognises ('Infinity',
+    '-Infinity', 'NaN'); every other value passes through unchanged.
+
+    analyze.compute_stats legitimately returns profit_factor=float('inf')
+    whenever a slice has zero losing trades (gross_loss == 0) -- a correct
+    analyzer answer, not a bug. The problem is purely at the JSON boundary:
+    json.dumps (what psycopg2.extras.Json uses) happily emits the bare token
+    `Infinity` -- valid Python/JavaScript, NOT valid JSON per RFC 8259 -- and
+    Postgres's jsonb input parser rejects it outright
+    (InvalidTextRepresentation: Token "Infinity" is invalid). This is not a
+    hypothetical: it is what the very first real config in the Phase 7 sweep
+    (ADX-25p0__ERV) hit on its first insert.
+
+    The replacement is a STRING, not a fabricated numeric sentinel (e.g.
+    999999): both Python's float() and Postgres's ::double precision cast
+    already parse 'Infinity' / '-Infinity' / 'NaN' back to those exact
+    special values, so a reader can still do
+    (metrics->>'profit_factor')::double precision and get the right answer.
+    Not None either -- None/JSON-null is already this schema's convention for
+    "zero trades in this window" (see insert_results' own docstring);
+    conflating "infinitely good" with "no data" would destroy more meaning
+    than a string-typed field costs.
+    """
+    if isinstance(value, float):
+        if math.isnan(value):
+            return 'NaN'
+        if math.isinf(value):
+            return 'Infinity' if value > 0 else '-Infinity'
+        return value
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+    return value
 
 
 def open_run(conn, run_uid, registry_store, split_date, git_sha, universe_version_id) -> int:
@@ -107,13 +148,16 @@ def insert_results(conn, run_id, rows, page_size=1000) -> int:
     duplicate silently -- see the module docstring for where idempotency
     actually lives.
 
-    metrics is wrapped in psycopg2.extras.Json(...) for every row, including
-    when it is None: Json(None) encodes to the SQL string literal 'null',
-    which Postgres casts to the JSONB scalar `null` -- a real, non-NULL jsonb
-    value, not a SQL NULL. That is what lets a window with zero trades
-    (compute_stats' "no data" None, passed through by sweep_one) satisfy
-    metrics's NOT NULL constraint while still recording "no data" rather than
-    a fabricated zero-shaped dict.
+    metrics is run through _json_safe (non-finite floats -> text tokens; see
+    that function's docstring for why compute_stats' profit_factor=inf is
+    real, correct output that needs this) and then wrapped in
+    psycopg2.extras.Json(...) for every row, including when it is None:
+    Json(None) encodes to the SQL string literal 'null', which Postgres casts
+    to the JSONB scalar `null` -- a real, non-NULL jsonb value, not a SQL
+    NULL. That is what lets a window with zero trades (compute_stats' "no
+    data" None, passed through by sweep_one) satisfy metrics's NOT NULL
+    constraint while still recording "no data" rather than a fabricated
+    zero-shaped dict.
 
     page_size defaults to 1000, not to execute_values' own default of 100:
     at ~12,000 rows per export (89 exports averaging roughly 1.08M aggregate
@@ -126,7 +170,7 @@ def insert_results(conn, run_id, rows, page_size=1000) -> int:
     if not rows:
         return 0
     values = [
-        tuple(psycopg2.extras.Json(row['metrics']) if col == 'metrics'
+        tuple(psycopg2.extras.Json(_json_safe(row['metrics'])) if col == 'metrics'
               else (run_id if col == 'run_id' else row[col])
               for col in _RESULT_COLUMNS)
         for row in rows

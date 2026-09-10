@@ -52,6 +52,22 @@ def test_discover_exports_finds_signal_dirs_and_skips_candles(tmp_path):
     assert candles_dir == tmp_path / 'candles'
 
 
+# ── filename_safe_symbol ──────────────────────────────────────────────────
+
+def test_filename_safe_symbol_replaces_colon_with_underscore():
+    """
+    19 of the 222 live series carry a colon in storage_symbol (XYZ:AAPL,
+    XYZ:GOLD, XYZ:XYZ100, ...) -- valid in the symbol CSV column and in
+    active_universe.storage_symbol, but the real Phase 7 export's candle
+    filenames use an underscore instead (verified:
+    /tmp/p7-exports/candles/XYZ_AAPL_1d.csv, not XYZ:AAPL_1d.csv). Missing
+    this crashed the very first real timing trial with a plain
+    FileNotFoundError on the candles path.
+    """
+    assert run_sweep.filename_safe_symbol('XYZ:AAPL') == 'XYZ_AAPL'
+    assert run_sweep.filename_safe_symbol('BTCUSDT') == 'BTCUSDT'
+
+
 # ── split_signals_by_series ──────────────────────────────────────────────
 
 MERGED_HEADER = ('symbol,interval,open_time,signal,signal_type,close,sl_strategy,sl_pct,'
@@ -74,6 +90,22 @@ def test_split_signals_by_series_groups_rows_by_symbol_and_interval(tmp_path):
     aaa_1d_lines = open(paths[('AAA', '1d')]).read().splitlines()
     assert len(aaa_1d_lines) == 2  # header + 1 data row
     assert 'AAA,1d,2024-01-02' in aaa_1d_lines[1]
+
+
+def test_split_signals_by_series_sanitizes_the_filename_but_keeps_the_real_key(tmp_path):
+    merged = tmp_path / 'signals.csv'
+    merged.write_text(
+        MERGED_HEADER
+        + 'XYZ:AAPL,1d,2024-01-02 00:00:00+00,BUY,EMA21_CONFLUENCE,100.0,ATR_OFFSET,5.0,95.0,95.0,92.0,97.0\n'
+    )
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    paths = run_sweep.split_signals_by_series(merged, out_dir)
+
+    assert set(paths) == {('XYZ:AAPL', '1d')}  # the dict key keeps the real symbol
+    on_disk = paths[('XYZ:AAPL', '1d')]
+    assert on_disk.endswith('XYZ_AAPL_1d.csv')  # the file itself does not
+    assert ':' not in on_disk.rsplit('/', 1)[-1]
 
 
 def test_split_signals_by_series_output_loads_through_the_real_load_signals(tmp_path):
@@ -239,7 +271,8 @@ def _write_candles(tmp_path, symbols_intervals):
     candles_dir.mkdir(exist_ok=True)
     rows = ''.join(f'2024-01-{d:02d} 00:00:00+00,100,106,94,102\n' for d in range(1, 12))
     for symbol, interval in symbols_intervals:
-        (candles_dir / f'{symbol}_{interval}.csv').write_text(CDL_HEADER + rows)
+        name = f'{run_sweep.filename_safe_symbol(symbol)}_{interval}.csv'
+        (candles_dir / name).write_text(CDL_HEADER + rows)
     return candles_dir
 
 
@@ -301,6 +334,42 @@ def test_process_export_deletes_then_inserts_and_commits_once(tmp_path, monkeypa
     assert all(r['tier'] == 'A' for r in aaa_aggregate)
     bbb_aggregate = [r for r in rows if r['symbol'] == 'BBB' and r['signal_type'] is None]
     assert all(r['tier'] == 'C' for r in bbb_aggregate)
+
+
+def test_process_export_resolves_candles_for_a_colon_symbol(tmp_path, monkeypatch):
+    """
+    Regression test for the FileNotFoundError the first real timing trial hit:
+    a colon-carrying symbol (e.g. XYZ:AAPL) must resolve to its underscored
+    candle filename, not crash trying to open a literal 'XYZ:AAPL_1d.csv'.
+    """
+    export_dir = _write_export(tmp_path, 'NONE-x__EMR', [
+        'XYZ:AAPL,1d,2024-01-02 00:00:00+00,BUY,EMA21_CONFLUENCE,100.0,ATR_OFFSET,5.0,95.0,95.0,92.0,97.0\n',
+    ])
+    candles_dir = _write_candles(tmp_path, [('XYZ:AAPL', '1d')])
+    no_cost_listing = run_sweep.registry.Listing(
+        underlying='TEST', venue='yahoo', wire_symbol='TEST', family='equity',
+        cluster_id=None, fee_bps=0.0, funding_apr=0.0, funding_sd=0.0,
+        is_primary=True, costs_modelled=False,
+    )
+    series_registry = {('XYZ:AAPL', '1d'): ('B', no_cost_listing)}
+
+    captured = {}
+
+    def fake_insert(conn, run_id, rows):
+        captured['rows'] = rows
+        return len(rows)
+
+    monkeypatch.setattr(run_sweep.results_db, 'delete_export_rows', lambda *a, **k: 0)
+    monkeypatch.setattr(run_sweep.results_db, 'insert_results', fake_insert)
+
+    class _Conn:
+        def commit(self):
+            pass
+
+    run_sweep.process_export(_Conn(), run_id=1, export_dir=export_dir, candles_dir=candles_dir,
+                              series_registry=series_registry, split_date=datetime(2025, 3, 28))
+    assert captured['rows']
+    assert all(r['symbol'] == 'XYZ:AAPL' for r in captured['rows'])  # DB rows keep the real symbol
 
 
 def test_process_export_raises_on_a_series_missing_from_the_registry(tmp_path, monkeypatch):

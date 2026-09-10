@@ -167,6 +167,49 @@ def test_none_metrics_survive_as_jsonb_null_not_sql_null(scratch_db):
     assert metrics is None  # psycopg2 decodes the jsonb scalar `null` back to Python None
 
 
+def test_infinite_profit_factor_is_stored_as_a_text_token_and_round_trips(scratch_db):
+    """
+    analyze.compute_stats returns profit_factor=float('inf') whenever a slice
+    has zero losing trades (gross_loss == 0) -- a real, correct analyzer
+    answer, not an edge case to suppress; it is the very first thing the real
+    ADX-25p0__ERV sweep hit on its first insert. psycopg2.extras.Json uses
+    json.dumps, which happily emits the bare token `Infinity` -- valid Python/
+    JS, NOT valid JSON per RFC 8259 -- and Postgres's jsonb parser rejects it
+    outright (InvalidTextRepresentation: Token "Infinity" is invalid). Fixed
+    by storing the TEXT token 'Infinity' (a JSON string), which both
+    Postgres's ::double precision cast and Python's float() already parse
+    back to the same special value -- not a fabricated numeric sentinel, and
+    not None (None/JSON-null already means "zero trades in this window";
+    conflating "infinitely good" with "no data" would be a worse loss of
+    meaning than a string-typed field).
+    """
+    run_id = _open(scratch_db, 't-infinite-pf')
+    metrics = {'profit_factor': float('inf'), 'total': 5, 'avg_loss': 0.0}
+    rows = _stamp([_row(metrics=metrics)], **EXPORT)
+    results_db.insert_results(scratch_db, run_id, rows)
+    scratch_db.commit()
+    with scratch_db.cursor() as cur:
+        cur.execute('SELECT metrics FROM backtest_result WHERE run_id = %s', (run_id,))
+        got = cur.fetchone()[0]
+    assert got['profit_factor'] == 'Infinity'
+    assert float(got['profit_factor']) == float('inf')
+    assert got['total'] == 5 and got['avg_loss'] == 0.0  # untouched fields round-trip normally
+
+
+def test_negative_infinity_and_nan_are_also_sanitized_and_nested(scratch_db):
+    run_id = _open(scratch_db, 't-nan-neginf')
+    metrics = {'a': float('-inf'), 'b': float('nan'), 'c': 3.5,
+               'nested': {'d': float('inf'), 'e': [1.0, float('inf')]}}
+    rows = _stamp([_row(metrics=metrics)], **EXPORT)
+    results_db.insert_results(scratch_db, run_id, rows)
+    scratch_db.commit()
+    with scratch_db.cursor() as cur:
+        cur.execute('SELECT metrics FROM backtest_result WHERE run_id = %s', (run_id,))
+        got = cur.fetchone()[0]
+    assert got == {'a': '-Infinity', 'b': 'NaN', 'c': 3.5,
+                    'nested': {'d': 'Infinity', 'e': [1.0, 'Infinity']}}
+
+
 def test_1000_rows_insert_in_one_statement(scratch_db):
     """
     Row-at-a-time across ~1M rows would be unusably slow (the brief's own
