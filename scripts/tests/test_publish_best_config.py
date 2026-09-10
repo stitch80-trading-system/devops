@@ -291,3 +291,66 @@ def test_fetch_l5_rows_ignores_other_granularity_levels(seeded):
 
     assert len(rows) == 1
     assert rows[0]['symbol'] == 'BTCUSDT'
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# CLI output: --write path warns about Kafka dependency
+# ═══════════════════════════════════════════════════════════════════════════
+
+class _ConnectionProxy:
+    """Wraps a connection to suppress close() calls, so tests using seeded
+    fixture can call main() without invalidating the connection for other tests."""
+    def __init__(self, conn):
+        self._conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def close(self):
+        # Suppress close() to keep the underlying connection alive
+        pass
+
+
+def test_write_path_emits_kafka_dependency_warning(seeded, capsys, monkeypatch):
+    """After writing, the tool prints a next-step pointer explaining that the
+    engine reads the Kafka topic, not Postgres -- without this step it silently
+    stays on stale overrides."""
+    conn, run_id, version_id, listing_id = seeded
+    _seed_l5_row(conn, run_id, 'BTCUSDT', overrides_verified=True)
+    conn.commit()
+
+    # Mock registry_db.connect to return a wrapped connection whose close() is
+    # a no-op, so main()'s conn.close() doesn't invalidate the connection.
+    monkeypatch.setattr(pbc.registry_db, 'connect', lambda dsn: _ConnectionProxy(conn))
+
+    # Call main() with --write
+    pbc.main(['--run-uid', 'test-publish-run', '--write'])
+
+    captured = capsys.readouterr()
+    # Verify the message appears, explaining the dependency and why it matters
+    assert 'registry_publish.py --write' in captured.out
+    assert 'config.instruments' in captured.out
+    assert 'Kafka topic' in captured.out
+    # The why-part: engine reads Kafka not Postgres, silent failure
+    assert 'not Postgres' in captured.out
+
+
+def test_dry_run_does_not_emit_kafka_warning(seeded, capsys, monkeypatch):
+    """The Kafka dependency warning appears only on the write path, not dry-run.
+    A dry run must only warn about being a dry run, not train someone to ignore
+    output by printing irrelevant warnings."""
+    conn, run_id, version_id, listing_id = seeded
+    _seed_l5_row(conn, run_id, 'BTCUSDT', overrides_verified=True)
+    conn.commit()
+
+    monkeypatch.setattr(pbc.registry_db, 'connect', lambda dsn: _ConnectionProxy(conn))
+
+    # Call main() with --dry-run
+    pbc.main(['--run-uid', 'test-publish-run', '--dry-run'])
+
+    captured = capsys.readouterr()
+    # Verify the dry-run message appears
+    assert 'DRY RUN' in captured.out
+    # Verify the Kafka warning does NOT appear
+    assert 'registry_publish.py --write' not in captured.out
+    assert 'config.instruments' not in captured.out

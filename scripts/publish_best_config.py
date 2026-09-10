@@ -297,7 +297,12 @@ def main(argv=None) -> int:
         conn.close()
 
     _print_summary(plans, write)
-    if not write:
+    if write:
+        print('\nNext: run `registry_publish.py --write`. The engine reads the '
+              '`config.instruments` Kafka topic, not Postgres -- without this step '
+              'it will keep using the previously published overrides, and will not '
+              'warn you.')
+    else:
         print('\nDRY RUN -- nothing written. Pass --write (without --dry-run) to publish '
               'for real.')
     return 0
