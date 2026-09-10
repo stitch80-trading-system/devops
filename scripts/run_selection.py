@@ -154,6 +154,19 @@ def load_rows(conn, run_id):
     ever calling select_best (see build_evidence_rows), not by trusting that
     select_best's own guard 1 will do it if test rows were handed in too.
 
+    ORDER BY symbol, interval, stop_strategy, filter_mode, filter_threshold,
+    entry_toggles -- without it, the row order this function returns is
+    whatever Postgres' query planner happened to produce (physical row order,
+    a parallel sequential scan, index order after a re-sweep re-populated the
+    table) and is not guaranteed stable between two runs over the identical
+    data. select_best's own tie-break cascade (selection.py) resolves an exact
+    pooled-profit-factor tie deterministically regardless of input order, but
+    a config's pooled profit_factor ITSELF is a sum of floats (_pool), and
+    floating-point addition is not associative -- a different summation order
+    can, in principle, differ in its last bit. Sorting here, once, pins that
+    order so 'run this twice over the same backtest_result rows' is guaranteed
+    byte-identical, not just usually identical.
+
     Raises RuntimeError if any matched-by-run_id row has no active_universe
     counterpart at its (symbol, interval) -- the same "registry and results are
     out of sync" hazard run_sweep.process_export already guards against for the
@@ -166,7 +179,9 @@ def load_rows(conn, run_id):
         'br.capital_eligible, br.signals, br.metrics, au.family, au.cluster_id '
         'FROM backtest_result br '
         'JOIN active_universe au ON au.storage_symbol = br.symbol AND au.interval = br.interval '
-        "WHERE br.run_id = %s AND br.signal_type IS NULL AND br.eval_window IN ('train', 'test')"
+        "WHERE br.run_id = %s AND br.signal_type IS NULL AND br.eval_window IN ('train', 'test') "
+        'ORDER BY br.symbol, br.interval, br.stop_strategy, br.filter_mode, '
+        'br.filter_threshold, br.entry_toggles'
     )
     with conn.cursor() as cur:
         cur.execute(query, (run_id,))
@@ -329,6 +344,26 @@ def evidence_for(level, scope_key, config, candidates_considered, train_rows, te
     level example), and overrides_verified (test_profit_factor >= TEST_PF_GATE,
     never true by default -- see TEST_PF_GATE).
 
+    train_series_count/test_series_count: how many distinct symbol:interval
+    series were actually pooled into train_profit_factor/test_profit_factor --
+    the field that lets a reader see a winner's concentration (L0's 1.763 pools
+    27 series; L1's 5.887 pools 9) without going back to backtest_result and
+    reconstructing contributors_for's own grouping by hand. train_series_count
+    is len(contributors) -- every contributor already cleared _survives_guards,
+    which requires non-None, finite-PF metrics (see selection._survives_guards),
+    so every contributor is real, poolable data, never a placeholder. This is
+    the SAME count select_best itself computes as `series_count` for L1-L5
+    winners (both count guard survivors matching one scope and one exact config
+    identity out of the same train_rows -- see _assert_winner_matches_evidence,
+    which checks the two never disagree); L0 has no select_best winner to check
+    against, so this is L0's only source for the figure. test_series_count is
+    len(matched_test_with_metrics) -- the subset of matched_test that actually
+    has usable metrics, i.e. exactly the rows pooled_pf_and_trades pools for the
+    test side; it can be less than train_series_count (a series can clear
+    min_trades on the longer train window while having too few, or zero,
+    signals in the shorter test window) but never more, since matched_test
+    itself is built only from contributors' own (symbol, interval) pairs.
+
     `candidates_considered` is taken as given, not recomputed: for L1-L5 it is
     literally select_best's own returned field (len(scope_rows) -- every guard
     survivor in that scope, across every candidate configuration, independent of
@@ -361,12 +396,14 @@ def evidence_for(level, scope_key, config, candidates_considered, train_rows, te
     train_pf, train_trades = pooled_pf_and_trades(contributors)
     train_signals = sum(row['signals'] for row in contributors)
     train_return_pct = pooled_return_pct(contributors)
+    train_series_count = len(contributors)
 
     matched_test = matched_test_rows(test_index, contributors, config)
     matched_test_with_metrics = [row for row in matched_test if row['metrics'] is not None]
     test_pf, test_trades = pooled_pf_and_trades(matched_test_with_metrics)
     test_signals = sum(row['signals'] for row in matched_test)
     test_return_pct = pooled_return_pct(matched_test_with_metrics)
+    test_series_count = len(matched_test_with_metrics)
 
     gap = (train_pf - test_pf) if (train_pf is not None and test_pf is not None) else None
     overrides_verified = test_pf is not None and test_pf >= TEST_PF_GATE
@@ -385,14 +422,53 @@ def evidence_for(level, scope_key, config, candidates_considered, train_rows, te
         'train_trades': train_trades,
         'train_profit_factor': train_pf,
         'train_return_pct': train_return_pct,
+        'train_series_count': train_series_count,
         'test_signals': test_signals,
         'test_trades': test_trades,
         'test_profit_factor': test_pf,
         'test_return_pct': test_return_pct,
+        'test_series_count': test_series_count,
         'train_test_gap': gap,
         'candidates_considered': candidates_considered,
         'overrides_verified': overrides_verified,
     }
+
+
+def _assert_winner_matches_evidence(level, scope_key, winner, evidence_row):
+    """
+    The self-proof (Important 2): selection.select_best's own winner already
+    carries profit_factor/total_trades/series_count -- the exact figures that
+    won this scope. evidence_row recomputes the train side of the SAME three
+    figures completely independently (contributors_for + pooled_pf_and_trades,
+    reusing selection._survives_guards/_scope_key/_pool -- never select_best's
+    own internals; see evidence_for's own docstring). If those two
+    computations ever disagree, the published train_profit_factor/
+    train_trades/train_series_count would not actually be the figures that won
+    -- exactly how a MIN_TRADES drift between this module and selection.py's
+    own default would surface (see MIN_TRADES above), and exactly the class of
+    bug a docstring claim ("the published evidence is the same book that won")
+    cannot catch but a runtime check, run on every winner on every run, does.
+
+    Raises RuntimeError rather than using a bare `assert` -- `python -O`
+    strips assert statements, which would silently turn this back into the
+    same docstring-only claim it exists to replace.
+    """
+    mismatches = []
+    if winner['profit_factor'] != evidence_row['train_profit_factor']:
+        mismatches.append(f"profit_factor: select_best={winner['profit_factor']!r} "
+                           f"vs evidence_for={evidence_row['train_profit_factor']!r}")
+    if winner['total_trades'] != evidence_row['train_trades']:
+        mismatches.append(f"total_trades: select_best={winner['total_trades']!r} "
+                           f"vs evidence_for={evidence_row['train_trades']!r}")
+    if winner['series_count'] != evidence_row['train_series_count']:
+        mismatches.append(f"series_count: select_best={winner['series_count']!r} "
+                           f"vs evidence_for={evidence_row['train_series_count']!r}")
+    if mismatches:
+        raise RuntimeError(
+            f'{level} {scope_key!r}: select_best winner disagrees with its own independently '
+            f'recomputed evidence -- the published figures would not be the book that won. '
+            + '; '.join(mismatches)
+        )
 
 
 def build_evidence_rows(conn, run_id):
@@ -403,6 +479,20 @@ def build_evidence_rows(conn, run_id):
     calling select_best -- belt-and-suspenders on top of select_best's own guard
     1, so test-window rows are structurally absent from the selection call, not
     merely filtered out inside it (see load_rows' own docstring).
+
+    select_best is called with MIN_TRADES passed explicitly (Important 1) --
+    never relying on selection.select_best's own min_trades=20 default -- so
+    the pool that chooses a winner and the pool contributors_for (via
+    evidence_for) recomputes that winner's published evidence from can never
+    silently drift onto two different min_trades thresholds even if
+    selection.py's own default ever changes. Every L1-L5 winner is then
+    cross-checked against its own recomputed evidence before being accepted
+    (_assert_winner_matches_evidence, Important 2) -- turning "passing
+    MIN_TRADES explicitly is enough" from an assumption back into a fact
+    checked on every winner, on every run, including this one catching a
+    reintroduced Important 1 automatically (a diverged min_trades pools a
+    different set of contributors than the one that actually won, so
+    profit_factor/total_trades/series_count would disagree).
     """
     rows = load_rows(conn, run_id)
     train_rows = [row for row in rows if row['eval_window'] == 'train']
@@ -415,10 +505,12 @@ def build_evidence_rows(conn, run_id):
                                  train_rows, test_index))
 
     for level in SELECTED_LEVELS:
-        winners = selection.select_best(train_rows, level)
+        winners = selection.select_best(train_rows, level, MIN_TRADES)
         for scope_key, winner in winners.items():
-            results.append(evidence_for(level, scope_key, winner, winner['candidates_considered'],
-                                         train_rows, test_index))
+            evidence_row = evidence_for(level, scope_key, winner, winner['candidates_considered'],
+                                         train_rows, test_index)
+            _assert_winner_matches_evidence(level, scope_key, winner, evidence_row)
+            results.append(evidence_row)
 
     return results
 
@@ -429,7 +521,9 @@ _INSERT_COLUMNS = (
     'run_id', 'granularity_level', 'scope_key', 'symbol', 'interval',
     'variant', 'stop_strategy', 'filter_mode', 'filter_threshold', 'entry_toggles',
     'train_signals', 'train_trades', 'train_profit_factor', 'train_return_pct',
+    'train_series_count',
     'test_signals', 'test_trades', 'test_profit_factor', 'test_return_pct',
+    'test_series_count',
     'train_test_gap', 'candidates_considered', 'overrides_verified',
 )
 

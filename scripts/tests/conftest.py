@@ -38,9 +38,11 @@ if str(EMA_WAVE_DIR) not in sys.path:
     sys.path.insert(0, str(EMA_WAVE_DIR))
 
 _INIT = pathlib.Path(__file__).resolve().parents[2] / 'docker' / 'init-scripts'
-# Applied in order: 007 references universe_version(id), so 006 must exist first.
+# Applied in order: 007 references universe_version(id), so 006 must exist first;
+# 008 ALTERs the table 007 creates, so 007 must exist before 008 runs.
 MIGRATIONS = [_INIT / '006-instrument-registry.sql',
-              _INIT / '007-backtest-results.sql']
+              _INIT / '007-backtest-results.sql',
+              _INIT / '008-best-config-series-count.sql']
 MIGRATION = MIGRATIONS[0]      # kept: test_migration_006 reads this name
 
 # No default DSN, ever -- the real password is a 20-character secret in

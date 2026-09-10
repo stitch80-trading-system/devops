@@ -305,6 +305,11 @@ def test_evidence_for_no_test_data_leaves_test_figures_null_and_gate_closed():
     # train figures must still be populated even though test data is absent.
     assert ev['train_profit_factor'] is not None
     assert ev['candidates_considered'] == 1
+    # train_series_count is real (one contributor); test_series_count is 0,
+    # not None -- "no data" is a real, countable answer, same convention as
+    # test_trades/test_signals above.
+    assert ev['train_series_count'] == 1
+    assert ev['test_series_count'] == 0
 
 
 def test_evidence_for_candidates_considered_is_passed_through_not_recomputed():
@@ -327,6 +332,7 @@ def test_evidence_for_pools_not_averages_across_multiple_contributors():
     ev = run_selection.evidence_for('L2', '1d', SHIPPED, 2, train, {})
     assert ev['train_profit_factor'] == pytest.approx(7_000 / 6_200)
     assert ev['train_trades'] == 80
+    assert ev['train_series_count'] == 2
 
 
 def test_evidence_for_l0_infinite_shipped_pool_is_handled_not_crashed():
@@ -351,6 +357,41 @@ def test_evidence_for_l0_infinite_shipped_pool_is_handled_not_crashed():
     assert ev['train_trades'] == 25
     assert ev['train_test_gap'] is None
     assert ev['overrides_verified'] is False
+
+
+def test_evidence_for_test_series_count_excludes_matched_rows_with_none_metrics():
+    """
+    test_series_count must count only matched test rows with USABLE metrics --
+    matched_test_rows can return a row whose metrics is None (a 0-trade
+    test-window cell), and pooled_pf_and_trades/the test-side pooling already
+    excludes such a row via matched_test_with_metrics upstream (see
+    evidence_for's own body); test_series_count must agree with that same
+    filtering, not just count every matched row regardless of whether it fed
+    the pool.
+    """
+    train = [_row(symbol='AAA'), _row(symbol='BBB')]
+    test_rows = [
+        _row(symbol='AAA', window='test', pf=1.2, trades=25, gross_profit=30, gross_loss=25),
+        _row(symbol='BBB', window='test', pf=1.2, trades=25, gross_profit=30, gross_loss=25),
+    ]
+    test_rows[1]['metrics'] = None
+    test_index = run_selection.test_rows_index(test_rows)
+    ev = run_selection.evidence_for('L2', '1d', SHIPPED, 2, train, test_index)
+    assert ev['train_series_count'] == 2
+    assert ev['test_series_count'] == 1
+
+
+def test_evidence_for_test_series_count_never_exceeds_train_series_count():
+    """A series can clear min_trades on the (longer) train window while having
+    too few -- or zero -- signals in the (shorter) test window, so
+    test_series_count can be less than train_series_count; matched_test_rows
+    only ever looks up contributors' own series, so it can never be more."""
+    train = [_row(symbol='AAA'), _row(symbol='BBB')]
+    test_index = run_selection.test_rows_index(
+        [_row(symbol='AAA', window='test', pf=1.2, trades=25, gross_profit=30, gross_loss=25)])
+    ev = run_selection.evidence_for('L2', '1d', SHIPPED, 2, train, test_index)
+    assert ev['train_series_count'] == 2
+    assert ev['test_series_count'] == 1
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -496,6 +537,48 @@ def test_load_rows_is_scoped_to_its_own_run(clean):
     assert len(run_selection.load_rows(clean, run_a)) == 1
 
 
+def test_load_rows_returns_rows_in_deterministic_sorted_order(clean):
+    """
+    Important 3a: load_rows must ORDER BY (symbol, interval, stop_strategy,
+    filter_mode, filter_threshold, entry_toggles), so two runs over identical
+    backtest_result data can never see a different physical row order --
+    which matters because a config's pooled profit_factor is a sum of floats
+    (selection._pool), and floating-point addition is not associative; a
+    fixed row order is what makes 'run this twice, get byte-identical
+    columns' a guarantee rather than a usual case. Rows are inserted here in
+    scrambled order (not already sorted) so a passing assertion is not an
+    accident of insertion order.
+    """
+    version_id = _seed_universe_version(clean)
+    btc = _seed_listing(clean, 'BTCUSDT')
+    eth = _seed_listing(clean, 'ETHUSDT')
+    _seed_member(clean, version_id, btc, '1d')
+    _seed_member(clean, version_id, eth, '1d')
+    run_id = _open_run(clean, 't-load-order')
+    results_db.insert_results(clean, run_id, [
+        _bt_row(run_id=run_id, symbol='ETHUSDT', entry_toggles='R', stop_strategy='RIBBON_OFFSET'),
+        _bt_row(run_id=run_id, symbol='BTCUSDT', entry_toggles='R', stop_strategy='RIBBON_OFFSET',
+                filter_mode='ADX', filter_threshold=25.0),
+        _bt_row(run_id=run_id, symbol='ETHUSDT', entry_toggles='E', stop_strategy='ATR_OFFSET'),
+        _bt_row(run_id=run_id, symbol='BTCUSDT', entry_toggles='E', stop_strategy='ATR_OFFSET'),
+    ])
+    clean.commit()
+
+    rows = run_selection.load_rows(clean, run_id)
+    # decisive: insertion order was not already sorted by symbol.
+    assert [r['symbol'] for r in rows] != ['ETHUSDT', 'BTCUSDT', 'ETHUSDT', 'BTCUSDT']
+
+    keys = [(r['symbol'], r['interval'], r['stop_strategy'], r['filter_mode'],
+             r['filter_threshold'], r['entry_toggles']) for r in rows]
+
+    def _sort_key(k):
+        threshold = k[4]
+        return (k[0], k[1], k[2], k[3], threshold is not None, threshold or 0.0, k[5])
+
+    assert keys == sorted(keys, key=_sort_key)
+    assert [r['symbol'] for r in rows] == ['BTCUSDT', 'BTCUSDT', 'ETHUSDT', 'ETHUSDT']
+
+
 # ── persist / delete_run_rows / insert_evidence_rows ─────────────────────
 
 def _evidence(**overrides):
@@ -504,8 +587,10 @@ def _evidence(**overrides):
         'interval': '1d', 'variant': 'V1-SL', 'stop_strategy': 'ATR_OFFSET',
         'filter_mode': 'NONE', 'filter_threshold': None, 'entry_toggles': 'E,M,R',
         'train_signals': 45, 'train_trades': 40, 'train_profit_factor': 1.8,
-        'train_return_pct': 12.0, 'test_signals': 28, 'test_trades': 25,
-        'test_profit_factor': 1.6, 'test_return_pct': 9.0, 'train_test_gap': 0.2,
+        'train_return_pct': 12.0, 'train_series_count': 1,
+        'test_signals': 28, 'test_trades': 25,
+        'test_profit_factor': 1.6, 'test_return_pct': 9.0, 'test_series_count': 1,
+        'train_test_gap': 0.2,
         'candidates_considered': 270, 'overrides_verified': True,
     }
     ev.update(overrides)
@@ -514,18 +599,19 @@ def _evidence(**overrides):
 
 def test_persist_round_trips_every_column(clean):
     run_id = _open_run(clean, 't-persist-roundtrip')
-    n = run_selection.persist(clean, run_id, [_evidence()])
+    n = run_selection.persist(clean, run_id, [_evidence(train_series_count=27, test_series_count=19)])
     assert n == 1
     with clean.cursor() as cur:
         cur.execute(
             'SELECT granularity_level, scope_key, symbol, interval, variant, stop_strategy, '
             'filter_mode, filter_threshold, entry_toggles, train_signals, train_trades, '
-            'train_profit_factor, train_return_pct, test_signals, test_trades, '
-            'test_profit_factor, test_return_pct, train_test_gap, candidates_considered, '
+            'train_profit_factor, train_return_pct, train_series_count, test_signals, '
+            'test_trades, test_profit_factor, test_return_pct, test_series_count, '
+            'train_test_gap, candidates_considered, '
             'overrides_verified FROM instrument_best_config WHERE run_id = %s', (run_id,))
         got = cur.fetchone()
     assert got == ('L5', 'BTCUSDT:1d', 'BTCUSDT', '1d', 'V1-SL', 'ATR_OFFSET', 'NONE', None,
-                    'E,M,R', 45, 40, 1.8, 12.0, 28, 25, 1.6, 9.0, 0.2, 270, True)
+                    'E,M,R', 45, 40, 1.8, 12.0, 27, 28, 25, 1.6, 9.0, 19, 0.2, 270, True)
 
 
 def test_persist_stores_null_profit_factor_and_gap_without_crashing(clean):
@@ -646,23 +732,42 @@ def test_build_evidence_rows_end_to_end(clean):
     assert l0['scope_key'] == '*'
     # SOLUSDT (not capital eligible) must not be pulled into L0's pool.
     assert l0['train_trades'] == 40 * 3  # BTCUSDT + ETHUSDT + XYZ:AAPL only
+    # Important 4: series_count is the field that shows a winner's concentration
+    # without going back to backtest_result. L0 pools all 3 eligible series on
+    # both sides (every symbol carries a SHIPPED test row).
+    assert l0['train_series_count'] == 3
+    assert l0['test_series_count'] == 3
 
     assert len(by_level['L1']) == 1
     l1 = by_level['L1'][0]
     assert l1['entry_toggles'] == 'E,M'   # ALT wins globally
     assert l1['train_profit_factor'] == pytest.approx(2.0)
+    # ALT pools all 3 series on train, but only 2 (BTCUSDT, ETHUSDT) have an
+    # ALT test-window row at all -- test_series_count < train_series_count,
+    # not equal, and not zeroed out just because XYZ:AAPL has no ALT test row.
+    assert l1['train_series_count'] == 3
+    assert l1['test_series_count'] == 2
 
     assert len(by_level['L2']) == 1  # only '1d' present
     assert by_level['L2'][0]['scope_key'] == '1d'
     assert by_level['L2'][0]['entry_toggles'] == 'E,M'
+    assert by_level['L2'][0]['train_series_count'] == 3
+    assert by_level['L2'][0]['test_series_count'] == 2
 
     l3_by_scope = {r['scope_key']: r for r in by_level['L3']}
     assert set(l3_by_scope) == {'crypto', 'equity'}
     assert l3_by_scope['crypto']['train_trades'] == 40 * 2       # BTCUSDT + ETHUSDT
     assert l3_by_scope['equity']['train_trades'] == 40           # XYZ:AAPL only
+    assert l3_by_scope['crypto']['train_series_count'] == 2
+    assert l3_by_scope['crypto']['test_series_count'] == 2
+    assert l3_by_scope['equity']['train_series_count'] == 1
+    assert l3_by_scope['equity']['test_series_count'] == 0        # no ALT test row for AAPL
 
     l4_by_scope = {r['scope_key']: r for r in by_level['L4']}
     assert set(l4_by_scope) == {'majors', 'standalone:AAPL'}
+    assert l4_by_scope['majors']['train_series_count'] == 2
+    assert l4_by_scope['standalone:AAPL']['train_series_count'] == 1
+    assert l4_by_scope['standalone:AAPL']['test_series_count'] == 0
 
     l5_by_scope = {r['scope_key']: r for r in by_level['L5']}
     # SOLUSDT never appears anywhere -- not capital eligible.
@@ -674,15 +779,24 @@ def test_build_evidence_rows_end_to_end(clean):
     assert btc5['train_profit_factor'] == pytest.approx(2.0)
     assert btc5['test_profit_factor'] == pytest.approx(1.6)
     assert btc5['overrides_verified'] is True   # cleared the 1.5 gate
+    # Every L5 row is exactly 1 series by construction (see selection.py's
+    # select_best docstring, TIE-BREAK CASCADE section) -- pinned here too so
+    # a reader comparing L0's 3 against L5's 1 sees the real concentration.
+    assert btc5['train_series_count'] == 1
+    assert btc5['test_series_count'] == 1
 
     eth5 = l5_by_scope['ETHUSDT:1d']
     assert eth5['test_profit_factor'] == pytest.approx(1.1)
     assert eth5['overrides_verified'] is False  # below the gate
+    assert eth5['train_series_count'] == 1
+    assert eth5['test_series_count'] == 1        # has a test row -- just below the gate
 
     aapl5 = l5_by_scope['XYZ:AAPL:1d']
     assert aapl5['symbol'] == 'XYZ:AAPL'
     assert aapl5['test_profit_factor'] is None   # no ALT test row for this series
     assert aapl5['overrides_verified'] is False
+    assert aapl5['train_series_count'] == 1
+    assert aapl5['test_series_count'] == 0       # no test row at all -- 0, not 1
 
     # candidates_considered must be real: 2 configs x 3 eligible series = 6 guard
     # survivors in every scope that spans all three (L0/L1/L2); L5 sees only its
@@ -698,6 +812,109 @@ def test_build_evidence_rows_end_to_end(clean):
     with clean.cursor() as cur:
         cur.execute('SELECT count(*) FROM instrument_best_config WHERE run_id = %s', (run_id,))
         assert cur.fetchone()[0] == len(evidence)
+
+
+# ── Important 1: MIN_TRADES passed explicitly, never selection's own default ──
+
+def test_build_evidence_rows_passes_min_trades_explicitly_not_selects_own_default(monkeypatch, clean):
+    """
+    build_evidence_rows must call selection.select_best with MIN_TRADES passed
+    explicitly (the third positional argument), never relying on select_best's
+    own min_trades=20 default -- otherwise, if that default ever moved, the
+    winner would be chosen on one pool (select_best's patched/moved default)
+    while contributors_for (which always uses this module's own MIN_TRADES)
+    recomputes its published evidence over a different one.
+
+    Proven by monkeypatching select_best's default to an absurd value
+    (999_999): if build_evidence_rows ever regressed to calling
+    `selection.select_best(train_rows, level)` with no third argument, every
+    row in this fixture (25 trades) would fail the patched default's guard
+    and L1 would come back with zero winners. With the fix, this module's own
+    MIN_TRADES=20 (passed explicitly) governs instead, so the winner still
+    appears -- completely unaffected by whatever selection.py's own default
+    happens to be.
+    """
+    monkeypatch.setattr(selection.select_best, '__defaults__', (999_999,))
+
+    version_id = _seed_universe_version(clean)
+    btc = _seed_listing(clean, 'BTCUSDT', family='crypto', cluster_id='majors')
+    _seed_member(clean, version_id, btc, '1d')
+    run_id = _open_run(clean, 't-min-trades-explicit')
+    results_db.insert_results(clean, run_id, [
+        _bt_row(run_id=run_id, symbol='BTCUSDT', eval_window='train',
+                metrics={'total': 25, 'profit_factor': 1.5, 'return_pct': 8.0,
+                         'gross_profit': 37.5, 'gross_loss': 25.0}),
+    ])
+    clean.commit()
+
+    evidence = run_selection.build_evidence_rows(clean, run_id)
+    l1_rows = [ev for ev in evidence if ev['granularity_level'] == 'L1']
+    assert len(l1_rows) == 1
+    assert l1_rows[0]['train_trades'] == 25
+
+
+# ── Important 2: the self-proof (winner vs its own recomputed evidence) ──────
+
+def test_build_evidence_rows_self_proof_fires_loudly_on_a_real_mismatch(monkeypatch, clean):
+    """
+    The runner must not just trust that select_best's own winner figures
+    agree with what contributors_for + pooled_pf_and_trades recompute
+    independently -- it must assert it, and fail loudly if they ever
+    disagree (Important 2). Proven against real, DB-backed data by wrapping
+    the real select_best so its returned winner's profit_factor is
+    deliberately corrupted, and confirming build_evidence_rows raises
+    RuntimeError rather than silently publishing the mismatched figure. This
+    is also exactly the failure mode Important 1's MIN_TRADES drift would
+    have produced, had it recurred: a different min_trades pools a different
+    contributor set than the one select_best actually scored, so the two
+    figures disagree.
+    """
+    real_select_best = selection.select_best
+
+    def _corrupting_select_best(rows, level, min_trades=20):
+        winners = real_select_best(rows, level, min_trades)
+        for winner in winners.values():
+            winner['profit_factor'] += 1.0   # deliberately wrong
+        return winners
+
+    monkeypatch.setattr(selection, 'select_best', _corrupting_select_best)
+
+    version_id = _seed_universe_version(clean)
+    btc = _seed_listing(clean, 'BTCUSDT', family='crypto', cluster_id='majors')
+    _seed_member(clean, version_id, btc, '1d')
+    run_id = _open_run(clean, 't-self-proof-fires')
+    results_db.insert_results(clean, run_id, [_bt_row(run_id=run_id, symbol='BTCUSDT')])
+    clean.commit()
+
+    with pytest.raises(RuntimeError, match='select_best winner disagrees'):
+        run_selection.build_evidence_rows(clean, run_id)
+
+
+def test_build_evidence_rows_self_proof_passes_silently_on_real_agreeing_data(clean):
+    """
+    Companion to the test above, and the more important of the two for
+    production confidence: run_selection.py's own module docstring says the
+    self-proof is 'checked on real data at every level on every run' -- this
+    proves that claim, on real (DB-backed) data, with NO mocking of
+    select_best at all. The assertion is reachable and actually evaluated for
+    every real L1-L5 winner, and it must not raise here: select_best's own
+    pooled figures and evidence_for's independently recomputed ones are, in
+    fact, the same book.
+    """
+    version_id = _seed_universe_version(clean)
+    btc = _seed_listing(clean, 'BTCUSDT', family='crypto', cluster_id='majors')
+    eth = _seed_listing(clean, 'ETHUSDT', family='crypto', cluster_id='majors')
+    _seed_member(clean, version_id, btc, '1d')
+    _seed_member(clean, version_id, eth, '1d')
+    run_id = _open_run(clean, 't-self-proof-passes')
+    results_db.insert_results(clean, run_id, [
+        _bt_row(run_id=run_id, symbol='BTCUSDT'),
+        _bt_row(run_id=run_id, symbol='ETHUSDT'),
+    ])
+    clean.commit()
+
+    evidence = run_selection.build_evidence_rows(clean, run_id)  # must not raise
+    assert any(ev['granularity_level'] == 'L1' for ev in evidence)
 
 
 # ── CLI glue ──────────────────────────────────────────────────────────────
