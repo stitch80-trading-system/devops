@@ -22,10 +22,20 @@ signals.csv to read as the stop price; only variant feeds run_portfolio's
 export regardless of its own resolved config -- would silently produce a
 portfolio that is not the configuration being evaluated, and the numbers would
 look entirely plausible. `resolve_symbol_config` + `verify_provenance` below
-exist specifically to make that failure mode loud instead of silent: every
-SeriesInput's (config_key, stop_column) is independently RE-DERIVED from
-instrument_best_config right before the portfolio runs, and any mismatch
-raises before a single run_portfolio call happens.
+exist specifically to make that failure mode loud instead of silent:
+`resolve_symbol_config` independently RE-DERIVES each symbol's
+(config_key, stop_column) from instrument_best_config, and `verify_provenance`
+checks that re-derivation against the recorded provenance AND -- the part
+that actually inspects the load, not just the bookkeeping around it --
+fingerprints every SeriesInput's loaded signals against a second, independent
+read of the export file the resolved config points at, straight off disk,
+never sharing the loader's own cache or code path. Any mismatch raises before
+a single run_portfolio call happens. (An earlier version of this check only
+did the bookkeeping half -- re-deriving config_key/stop_column and comparing
+them to a dict the same build step had populated with the same values, i.e.
+asserting X == X. It could not, and did not, catch a get_signals bug that
+returns the wrong export's rows while leaving that bookkeeping untouched --
+see verify_provenance's own docstring.)
 
 THE FALLBACK CASCADE (the second hard part): instrument_best_config does not
 carry a row for every (level, scope) combination -- a scope with no
@@ -61,6 +71,7 @@ those without touching the database or the filesystem.
 """
 import argparse
 import csv
+import hashlib
 import json
 import statistics
 import sys
@@ -159,10 +170,15 @@ def resolve_symbol_config(level, symbol, interval, family, cluster_id, rows_by_l
     it IS the backstop for itself).
     """
     if level == 'L0':
-        row = rows_by_level_scope.get(('L0', '*'))
+        # Routed through scope_key_for (rather than a hardcoded '*') so that
+        # function has exactly one reachable definition of "L0's scope key",
+        # used from both production and tests -- scope_key_for('L0', ...) is
+        # otherwise never reached outside tests/test_granularity_ladder.py.
+        scope = scope_key_for('L0', symbol, interval, family, cluster_id)
+        row = rows_by_level_scope.get(('L0', scope))
         if row is None:
             raise LookupError("instrument_best_config has no L0 row ('*' scope) -- cannot proceed.")
-        return {f: row[f] for f in FIVE_FIELDS}, 'L0', '*'
+        return {f: row[f] for f in FIVE_FIELDS}, 'L0', scope
 
     start = CASCADE.index(level)
     for lvl in CASCADE[start:]:
@@ -206,6 +222,33 @@ def percentile(values, q):
     hi = min(lo + 1, n - 1)
     frac = pos - lo
     return s[lo] + (s[hi] - s[lo]) * frac
+
+
+def _signal_fingerprint(signals):
+    """
+    Order-independent fingerprint over a list of signal dicts' (time, sl_price)
+    pairs -- the two fields that identify WHICH export, and WHICH column inside
+    it, a series' stop prices actually came from (close/signal/signal_type etc.
+    don't vary with config_key/stop_column the way sl_price does, so they add
+    nothing to what this is checking). Used by verify_provenance to compare
+    what actually ended up in a SeriesInput against a fresh, independent read
+    of the file the resolved config says it should have come from.
+
+    Sorted before hashing -- order-independent -- because row order inside a
+    shared, multi-series export file is an artifact of however it was parsed,
+    not part of what "loaded from the right export" means.
+    """
+    pairs = sorted((repr(s['time']), repr(s['sl_price'])) for s in signals)
+    h = hashlib.sha256()
+    for t, p in pairs:
+        h.update(t.encode())
+        h.update(b'\x00')
+        h.update(p.encode())
+        h.update(b'\x01')
+    return h.hexdigest()
+
+
+_EMPTY_SIGNAL_FINGERPRINT = _signal_fingerprint([])  # what a genuinely signal-less series looks like
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -333,6 +376,18 @@ def _load_signals_bucket(config_key, stop_column):
                 'signal_type': row['signal_type'],
                 'close': float(row['close']),
                 'sl_price': analyze.parse_float(row.get(stop_column, '')),
+                # sl_strategy/sl_pct are copied verbatim from the export row --
+                # kept only for row-shape parity with analyze.load_signals (see
+                # this function's own docstring). LIVE TRAP: they describe the
+                # ENGINE's own configured stop for that replay (whatever
+                # produced this signals.csv), NOT the stop_strategy this
+                # script's granularity sweep resolved for this symbol, whose
+                # column was read into sl_price above via the `stop_column`
+                # argument. The two agree only when stop_column happens to be
+                # the column the engine was configured to use for that replay.
+                # Nothing downstream reads either field today -- if that ever
+                # changes, resolve this discrepancy first; do not assume
+                # sl_strategy names the column sl_price actually came from.
                 'sl_strategy': row.get('sl_strategy', ''),
                 'sl_pct': analyze.parse_float(row.get('sl_pct', '')),
             })
@@ -344,6 +399,52 @@ def _load_signals_bucket(config_key, stop_column):
 def get_signals(config_key, symbol, interval, stop_column):
     bucket = _load_signals_bucket(config_key, stop_column)
     return list(bucket.get((symbol, interval), []))
+
+
+# A SECOND, INDEPENDENT reader, used only by verify_provenance. Deliberately
+# does NOT call get_signals/_load_signals_bucket and does NOT share
+# _signals_cache with them: sharing either would mean a bug in the loading
+# path itself (wrong export, a cache keyed wrong, a get_signals that ignores
+# one of its own arguments) could poison both what gets loaded into a
+# SeriesInput and what verify_provenance checks it against -- exactly the
+# circularity ("asserting X == X") the fingerprint check exists to remove. Its
+# own cache (_verify_signal_cache) is a separate dict, populated by a separate
+# open()/csv.DictReader() loop below -- structurally similar to
+# _load_signals_bucket because it has to parse the same CSV shape, but a
+# distinct piece of code on purpose. Do not "simplify" this by delegating to
+# _load_signals_bucket; that would silently undo the fix.
+_verify_signal_cache = {}
+
+
+def _read_signal_fingerprints_from_disk(config_key, stop_column):
+    """{(symbol, interval): fingerprint} for every series found in
+    <EXPORTS_DIR>/<config_key>/signals.csv, as of a fresh parse done right now
+    -- not the loader's cached bucket. See the module-level comment above."""
+    cache_key = (config_key, stop_column)
+    if cache_key in _verify_signal_cache:
+        return _verify_signal_cache[cache_key]
+
+    if stop_column not in analyze.STOP_COLUMNS:
+        raise ValueError(f'unknown stop column {stop_column!r}; expected one of {analyze.STOP_COLUMNS}')
+
+    path = EXPORTS_DIR / config_key / 'signals.csv'
+    if not path.exists():
+        raise FileNotFoundError(f'export not found: {path}')
+
+    bucket = defaultdict(list)
+    with open(path, newline='') as f:
+        reader = csv.DictReader(f)
+        if reader.fieldnames is None or stop_column not in reader.fieldnames:
+            raise ValueError(f'{path} has no {stop_column!r} column')
+        for row in reader:
+            bucket[(row['symbol'], row['interval'])].append({
+                'time': analyze.parse_time(row['open_time']),
+                'sl_price': analyze.parse_float(row.get(stop_column, '')),
+            })
+
+    fingerprints = {key: _signal_fingerprint(rows) for key, rows in bucket.items()}
+    _verify_signal_cache[cache_key] = fingerprints
+    return fingerprints
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -363,7 +464,11 @@ def build_series_inputs_for_level(level, eligible_symbols, reg_info, rows_by_lev
     config (resolved_level/resolved_scope_key -- 'L5' unless this symbol fell
     back), the five config fields, the derived config_key/stop_column, and how
     many signal rows were found. This is the "log the per-level mapping" the
-    task calls for, AND the input verify_provenance re-checks independently.
+    task calls for, AND the bookkeeping half of what verify_provenance
+    re-checks independently -- verify_provenance also takes the series_inputs
+    returned alongside this provenance and fingerprints their actual `signals`
+    against a fresh disk read, which is the half that catches a bad load this
+    dict alone cannot reveal (see verify_provenance's own docstring).
     """
     series_inputs = []
     provenance = []
@@ -389,27 +494,62 @@ def build_series_inputs_for_level(level, eligible_symbols, reg_info, rows_by_lev
     return series_inputs, provenance
 
 
-def verify_provenance(level, provenance, eligible_symbols, reg_info, rows_by_level_scope):
+def verify_provenance(level, provenance, series_inputs, eligible_symbols, reg_info, rows_by_level_scope):
     """
     THE CHECK task 13 requires before any number from this script may be
-    trusted. For every provenance row, independently RE-DERIVES the expected
-    (resolved_level, resolved_scope_key, config_key, stop_column) straight
-    from instrument_best_config (rows_by_level_scope) via the same pure
-    resolve_symbol_config/config_key_and_stop_column this module exposes for
-    testing -- NOT by trusting whatever build_series_inputs_for_level happened
-    to record -- and raises AssertionError on the first mismatch, before any
+    trusted. For every provenance row, this does TWO different things, and the
+    distinction between them matters:
+
+      (a) BOOKKEEPING. Independently RE-DERIVES the expected (resolved_level,
+          resolved_scope_key, config_key, stop_column) straight from
+          instrument_best_config (rows_by_level_scope) via the same pure
+          resolve_symbol_config/config_key_and_stop_column this module exposes
+          for testing, and checks the recorded provenance dict against it.
+
+      (b) THE LOAD ITSELF. Fingerprints the symbol's ACTUAL SeriesInput.signals
+          (its (time, sl_price) pairs -- see _signal_fingerprint) and compares
+          that fingerprint against a fresh, independent re-read of the export
+          file and stop column the resolved config implies
+          (_read_signal_fingerprints_from_disk, which does not call
+          get_signals and does not share its cache).
+
+    Raises AssertionError on the first mismatch in either half, before any
     portfolio run for this level is reported. Also confirms full coverage: all
     33 eligible symbols present, exactly once, no extras.
 
-    This does not catch a bug inside resolve_symbol_config itself (both the
-    build and the verify call the same function) -- that half is covered by
-    tests/test_granularity_ladder.py's fixture-based tests, independent of the
-    database and the filesystem. What THIS function catches is any drift
-    between what was actually loaded into a SeriesInput and what the resolved
-    config says should have been loaded -- e.g. a refactor that accidentally
-    reuses one symbol's config_key for another, or an omitted/duplicated
-    symbol in the build loop.
+    (a) alone is NOT sufficient, and used to be all this function did.
+    build_series_inputs_for_level computes config_key/stop_column once and
+    passes them BOTH to get_signals AND into the provenance dict -- so
+    re-deriving the same two values from the same pure functions on the same
+    inputs and asserting equality against that dict is asserting X == X. It
+    catches a bug that corrupts the RECORD (e.g. a refactor that reuses one
+    symbol's config_key for another's provenance entry, or an omitted/
+    duplicated symbol in the build loop) -- the harmless half, because a
+    corrupted record with correctly-loaded signals still produces correct
+    numbers. It does NOT catch a bug that corrupts the LOAD while leaving the
+    record correct (e.g. get_signals returning some other symbol's or some
+    other export's rows while config_key/stop_column are still written down
+    correctly) -- the half that matters, because that failure mode produces a
+    portfolio built from the wrong data with numbers that look entirely
+    plausible. (b) is what closes that gap: it is the one part of this
+    function that actually inspects what a SeriesInput was built with, rather
+    than trusting what build_series_inputs_for_level says it built it with.
+
+    Neither half catches a bug inside resolve_symbol_config itself (build,
+    part (a), and part (b)'s "expected" side all ultimately call it) -- that
+    is covered by tests/test_granularity_ladder.py's fixture-based tests,
+    independent of the database and the filesystem. Nor does either half catch
+    a bug shared by BOTH signal parsers (_load_signals_bucket and
+    _read_signal_fingerprints_from_disk both trust analyze.parse_time/
+    analyze.parse_float to parse a cell the same way) -- those are simple,
+    narrow, and tested on their own. What THIS function, as a whole, catches
+    is any drift between what a SeriesInput actually holds and what the
+    resolved config says it should hold -- the exact "loading every series
+    from one export" hazard the task brief calls out by name, whether the
+    proximate cause is a wrong export, a wrong column, a stale cache entry, or
+    a corrupted provenance record.
     """
+    series_by_symbol = {si.symbol: si for si in series_inputs}
     seen = []
     for p in provenance:
         symbol = p['symbol']
@@ -421,6 +561,7 @@ def verify_provenance(level, provenance, eligible_symbols, reg_info, rows_by_lev
             level, symbol, INTERVAL, family, cluster_id, rows_by_level_scope)
         expected_config_key, expected_stop_column = config_key_and_stop_column(expected_cfg)
 
+        # (a) bookkeeping -- does the RECORD agree with an independent re-derivation?
         assert p['resolved_level'] == expected_level, (
             f'{level}/{symbol}: provenance says resolved_level={p["resolved_level"]!r}, '
             f'independent re-derivation says {expected_level!r}')
@@ -428,14 +569,30 @@ def verify_provenance(level, provenance, eligible_symbols, reg_info, rows_by_lev
             f'{level}/{symbol}: provenance says resolved_scope_key={p["resolved_scope_key"]!r}, '
             f'independent re-derivation says {expected_scope!r}')
         assert p['config_key'] == expected_config_key, (
-            f'{level}/{symbol}: signals were loaded from export {p["config_key"]!r} but the '
-            f'resolved config implies {expected_config_key!r} -- WRONG EXPORT.')
+            f'{level}/{symbol}: provenance records export {p["config_key"]!r} but the '
+            f'resolved config implies {expected_config_key!r} -- WRONG EXPORT (bookkeeping).')
         assert p['stop_column'] == expected_stop_column, (
-            f'{level}/{symbol}: stop column {p["stop_column"]!r} does not match the resolved '
-            f'stop_strategy -- expected {expected_stop_column!r}.')
+            f'{level}/{symbol}: provenance records stop column {p["stop_column"]!r}, does not '
+            f'match the resolved stop_strategy -- expected {expected_stop_column!r} (bookkeeping).')
         assert (expected_level, expected_scope) in rows_by_level_scope, (
             f'{level}/{symbol}: resolved to {expected_level}/{expected_scope} but no such row '
             f'exists in instrument_best_config -- the cascade invented a fallback.')
+
+        # (b) the load itself -- does what actually ended up in SeriesInput.signals
+        # match a fresh, independent read of the export/column the resolved config
+        # implies? This is the half a sabotaged or buggy get_signals can defeat
+        # while leaving (a) untouched -- see this function's own docstring.
+        series_input = series_by_symbol.get(symbol)
+        assert series_input is not None, (
+            f'{level}/{symbol}: provenance covers this symbol but no matching SeriesInput was passed in.')
+        actual_fp = _signal_fingerprint(series_input.signals)
+        expected_fps = _read_signal_fingerprints_from_disk(expected_config_key, expected_stop_column)
+        expected_fp = expected_fps.get((symbol, INTERVAL), _EMPTY_SIGNAL_FINGERPRINT)
+        assert actual_fp == expected_fp, (
+            f'{level}/{symbol}: SeriesInput.signals does not match a fresh, independent read of '
+            f'{expected_config_key}/signals.csv (stop column {expected_stop_column!r}) -- signals '
+            f'were loaded from the WRONG EXPORT or the WRONG COLUMN, even though config_key/'
+            f'stop_column recorded in provenance claim to be correct.')
 
     eligible_set = set(eligible_symbols)
     seen_set = set(seen)
@@ -478,7 +635,7 @@ def run_one_ordering(series_inputs, variant_cfg, variant_by_symbol, admission_or
     }
 
 
-def run_level(level, series_inputs, variant_by_symbol, split_date, seeds=SEEDS):
+def run_level(series_inputs, variant_by_symbol, split_date, seeds=SEEDS):
     variant_cfg = analyze.VARIANTS['V1-SL']  # never actually used as a fallback: every symbol is in variant_by_symbol
     runs = []
     for order in DETERMINISTIC_ORDERS:
@@ -536,12 +693,24 @@ def build_arg_parser():
     parser.add_argument('--levels', nargs='+', default=list(LEVELS), choices=list(LEVELS))
     parser.add_argument('--seeds', type=int, default=40, help='Number of random admission seeds (1..N).')
     parser.add_argument('--out', default=None, help='Write full per-level results as JSON to this path.')
+    parser.add_argument('--exports-dir', default=str(EXPORTS_DIR),
+                         help=f'Directory holding <config_key>/signals.csv and candles/ '
+                              f'(default: {EXPORTS_DIR}).')
     return parser
 
 
 def main():
     args = build_arg_parser().parse_args()
     seeds = list(range(1, args.seeds + 1))
+
+    # Overridable rather than hardcoded (see build_arg_parser's --exports-dir):
+    # a script described as "the reproducible source of every number in this
+    # report" should not force every reproduction to overwrite the same /tmp
+    # path today's export happens to live at. Must happen before anything
+    # below touches the filesystem.
+    global EXPORTS_DIR, CANDLES_DIR
+    EXPORTS_DIR = Path(args.exports_dir)
+    CANDLES_DIR = EXPORTS_DIR / 'candles'
 
     conn = registry_db.connect()
     conn.set_session(readonly=True)  # belt-and-suspenders: this script must never write to these tables
@@ -593,7 +762,7 @@ def main():
     for level in args.levels:
         series_inputs, provenance = build_series_inputs_for_level(
             level, eligible_symbols, reg_info, rows_by_level_scope)
-        verify_provenance(level, provenance, eligible_symbols, reg_info, rows_by_level_scope)
+        verify_provenance(level, provenance, series_inputs, eligible_symbols, reg_info, rows_by_level_scope)
         all_provenance.extend(provenance)
 
         variant_by_symbol = {p['symbol']: analyze.VARIANTS[p['variant']] for p in provenance}
@@ -602,7 +771,7 @@ def main():
         print(f'{level}: {len(series_inputs)} series, '
               f'{len(fallback_symbols)} fell back ({sorted(fallback_symbols)})', file=sys.stderr)
 
-        runs = run_level(level, series_inputs, variant_by_symbol, split_date, seeds=seeds)
+        runs = run_level(series_inputs, variant_by_symbol, split_date, seeds=seeds)
         summary = summarize_level(level, runs, configs_published[level], train_series_count.get(level))
         level_summaries[level] = summary
         print(f'{level}: p25={summary["test_pf_p25"]:.4f} median={summary["test_pf_median"]:.4f} '
