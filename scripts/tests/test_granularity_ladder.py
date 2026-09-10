@@ -327,7 +327,7 @@ def test_verify_provenance_catches_wrong_export(monkeypatch):
 
     series_inputs, provenance = gl.build_series_inputs_for_level(level, list(reg_info), reg_info, rows)
 
-    with pytest.raises(AssertionError, match='WRONG EXPORT or the WRONG COLUMN'):
+    with pytest.raises(RuntimeError, match='WRONG EXPORT or the WRONG COLUMN'):
         gl.verify_provenance(level, provenance, series_inputs, list(reg_info), reg_info, rows)
 
 
@@ -373,7 +373,7 @@ def test_verify_provenance_catches_wrong_stop_column(monkeypatch):
 
     series_inputs, provenance = gl.build_series_inputs_for_level(level, list(reg_info), reg_info, rows)
 
-    with pytest.raises(AssertionError, match='WRONG EXPORT or the WRONG COLUMN'):
+    with pytest.raises(RuntimeError, match='WRONG EXPORT or the WRONG COLUMN'):
         gl.verify_provenance(level, provenance, series_inputs, list(reg_info), reg_info, rows)
 
 
@@ -383,7 +383,7 @@ def test_verify_provenance_catches_missing_symbol(monkeypatch):
     series_inputs = _well_formed_series_inputs(provenance)
     _patch_fingerprint_reads_to_match(monkeypatch, series_inputs)
 
-    with pytest.raises(AssertionError, match='coverage mismatch'):
+    with pytest.raises(RuntimeError, match='coverage mismatch'):
         gl.verify_provenance('L5', provenance, series_inputs, list(reg_info), reg_info, rows)
 
 
@@ -394,7 +394,7 @@ def test_verify_provenance_catches_duplicate_symbol(monkeypatch):
     series_inputs = _well_formed_series_inputs(provenance)
     _patch_fingerprint_reads_to_match(monkeypatch, series_inputs)
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(RuntimeError):
         gl.verify_provenance('L5', provenance, series_inputs, list(reg_info), reg_info, rows)
 
 

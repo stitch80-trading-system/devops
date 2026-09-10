@@ -95,6 +95,7 @@ import registry  # noqa: E402
 import registry_db  # noqa: E402
 import replay_sweep  # noqa: E402
 import selection  # noqa: E402
+import sweep  # noqa: E402
 import windows  # noqa: E402
 from portfolio import Caps, SeriesInput, run_portfolio  # noqa: E402
 
@@ -102,15 +103,6 @@ EXPORTS_DIR = Path('/tmp/p7-exports')
 CANDLES_DIR = EXPORTS_DIR / 'candles'
 INTERVAL = '1d'
 DATA_SOURCE = 'venue'
-
-# backtest_run.split_date for run_uid='phase7-20260910-d' is the date 2025-03-28
-# (verified via `SELECT split_date FROM backtest_run` -- see task-13-report.md).
-# Constructed the same way run_sweep.py's own parse_split_date does: a naive
-# datetime at midnight, the same shape analyze.parse_time produces for every
-# real trade/signal/candle timestamp -- windows.split_trades compares
-# `t['time'] >= split_date` directly, and a date/datetime mismatch there raises
-# TypeError deep inside window_stats, not here.
-SPLIT_DATE = datetime.strptime('2025-03-28', '%Y-%m-%d')
 
 TEST_PF_GATE = 1.5  # mirrors run_selection.py's own TEST_PF_GATE
 SEEDS = list(range(1, 41))  # 40 admission seeds, 'random' order
@@ -126,13 +118,12 @@ FIVE_FIELDS = ('variant', 'stop_strategy', 'filter_mode', 'filter_threshold', 'e
 
 # "The engine writes all three initial stop prices on every signal bar ...
 # Sweeping the three is therefore a read-time choice" -- analyze.py's own
-# STOP_COLUMNS comment. This is the map from the winning config's
-# stop_strategy to which of those three columns to read as sl_price.
-STOP_COLUMN_BY_STRATEGY = {
-    'ATR_OFFSET': 'sl_atr_price',
-    'RECENT_SWING': 'sl_swing_price',
-    'RIBBON_OFFSET': 'sl_ribbon_price',
-}
+# STOP_COLUMNS comment. sweep.py defines this exact map once, for the sweep
+# itself; imported here rather than redefined, because this is the one
+# duplicated rule whose divergence would be completely silent -- this script
+# would simulate a different stop column than the sweep measured, and every
+# resulting profit factor would still look entirely plausible.
+STOP_COLUMN_BY_STRATEGY = sweep.STOP_STRATEGIES
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -513,9 +504,15 @@ def verify_provenance(level, provenance, series_inputs, eligible_symbols, reg_in
           (_read_signal_fingerprints_from_disk, which does not call
           get_signals and does not share its cache).
 
-    Raises AssertionError on the first mismatch in either half, before any
+    Raises RuntimeError on the first mismatch in either half, before any
     portfolio run for this level is reported. Also confirms full coverage: all
-    33 eligible symbols present, exactly once, no extras.
+    33 eligible symbols present, exactly once, no extras. RuntimeError rather
+    than a bare `assert` -- `python -O` strips assert statements, which would
+    silently turn this back into a guard that cannot fail, the exact state a
+    reviewer demonstrated this function used to be in before the load-half
+    check existed (see the granularity-ladder report's §8 for the sabotage
+    probe). Mirrors the same RuntimeError-over-assert convention in
+    run_selection.py's `_assert_winner_matches_evidence`.
 
     (a) alone is NOT sufficient, and used to be all this function did.
     build_series_inputs_for_level computes config_key/stop_column once and
@@ -562,44 +559,54 @@ def verify_provenance(level, provenance, series_inputs, eligible_symbols, reg_in
         expected_config_key, expected_stop_column = config_key_and_stop_column(expected_cfg)
 
         # (a) bookkeeping -- does the RECORD agree with an independent re-derivation?
-        assert p['resolved_level'] == expected_level, (
-            f'{level}/{symbol}: provenance says resolved_level={p["resolved_level"]!r}, '
-            f'independent re-derivation says {expected_level!r}')
-        assert p['resolved_scope_key'] == expected_scope, (
-            f'{level}/{symbol}: provenance says resolved_scope_key={p["resolved_scope_key"]!r}, '
-            f'independent re-derivation says {expected_scope!r}')
-        assert p['config_key'] == expected_config_key, (
-            f'{level}/{symbol}: provenance records export {p["config_key"]!r} but the '
-            f'resolved config implies {expected_config_key!r} -- WRONG EXPORT (bookkeeping).')
-        assert p['stop_column'] == expected_stop_column, (
-            f'{level}/{symbol}: provenance records stop column {p["stop_column"]!r}, does not '
-            f'match the resolved stop_strategy -- expected {expected_stop_column!r} (bookkeeping).')
-        assert (expected_level, expected_scope) in rows_by_level_scope, (
-            f'{level}/{symbol}: resolved to {expected_level}/{expected_scope} but no such row '
-            f'exists in instrument_best_config -- the cascade invented a fallback.')
+        if p['resolved_level'] != expected_level:
+            raise RuntimeError(
+                f'{level}/{symbol}: provenance says resolved_level={p["resolved_level"]!r}, '
+                f'independent re-derivation says {expected_level!r}')
+        if p['resolved_scope_key'] != expected_scope:
+            raise RuntimeError(
+                f'{level}/{symbol}: provenance says resolved_scope_key={p["resolved_scope_key"]!r}, '
+                f'independent re-derivation says {expected_scope!r}')
+        if p['config_key'] != expected_config_key:
+            raise RuntimeError(
+                f'{level}/{symbol}: provenance records export {p["config_key"]!r} but the '
+                f'resolved config implies {expected_config_key!r} -- WRONG EXPORT (bookkeeping).')
+        if p['stop_column'] != expected_stop_column:
+            raise RuntimeError(
+                f'{level}/{symbol}: provenance records stop column {p["stop_column"]!r}, does not '
+                f'match the resolved stop_strategy -- expected {expected_stop_column!r} (bookkeeping).')
+        if (expected_level, expected_scope) not in rows_by_level_scope:
+            raise RuntimeError(
+                f'{level}/{symbol}: resolved to {expected_level}/{expected_scope} but no such row '
+                f'exists in instrument_best_config -- the cascade invented a fallback.')
 
         # (b) the load itself -- does what actually ended up in SeriesInput.signals
         # match a fresh, independent read of the export/column the resolved config
         # implies? This is the half a sabotaged or buggy get_signals can defeat
         # while leaving (a) untouched -- see this function's own docstring.
         series_input = series_by_symbol.get(symbol)
-        assert series_input is not None, (
-            f'{level}/{symbol}: provenance covers this symbol but no matching SeriesInput was passed in.')
+        if series_input is None:
+            raise RuntimeError(
+                f'{level}/{symbol}: provenance covers this symbol but no matching SeriesInput was passed in.')
         actual_fp = _signal_fingerprint(series_input.signals)
         expected_fps = _read_signal_fingerprints_from_disk(expected_config_key, expected_stop_column)
         expected_fp = expected_fps.get((symbol, INTERVAL), _EMPTY_SIGNAL_FINGERPRINT)
-        assert actual_fp == expected_fp, (
-            f'{level}/{symbol}: SeriesInput.signals does not match a fresh, independent read of '
-            f'{expected_config_key}/signals.csv (stop column {expected_stop_column!r}) -- signals '
-            f'were loaded from the WRONG EXPORT or the WRONG COLUMN, even though config_key/'
-            f'stop_column recorded in provenance claim to be correct.')
+        if actual_fp != expected_fp:
+            raise RuntimeError(
+                f'{level}/{symbol}: SeriesInput.signals does not match a fresh, independent read of '
+                f'{expected_config_key}/signals.csv (stop column {expected_stop_column!r}) -- signals '
+                f'were loaded from the WRONG EXPORT or the WRONG COLUMN, even though config_key/'
+                f'stop_column recorded in provenance claim to be correct.')
 
     eligible_set = set(eligible_symbols)
     seen_set = set(seen)
-    assert seen_set == eligible_set, (
-        f'{level}: coverage mismatch -- missing {sorted(eligible_set - seen_set)}, '
-        f'unexpected {sorted(seen_set - eligible_set)}')
-    assert len(seen) == len(eligible_symbols), f'{level}: provenance has {len(seen)} rows for {len(eligible_symbols)} symbols (duplicate)'
+    if seen_set != eligible_set:
+        raise RuntimeError(
+            f'{level}: coverage mismatch -- missing {sorted(eligible_set - seen_set)}, '
+            f'unexpected {sorted(seen_set - eligible_set)}')
+    if len(seen) != len(eligible_symbols):
+        raise RuntimeError(
+            f'{level}: provenance has {len(seen)} rows for {len(eligible_symbols)} symbols (duplicate)')
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -732,10 +739,12 @@ def main():
     # Cross-check the live L0 row against selection.py's own SHIPPED_CONFIG
     # constant -- they must agree, or L0 is not really "what ships today".
     l0_row = rows_by_level_scope.get(('L0', '*'))
-    assert l0_row is not None, 'instrument_best_config has no L0 row'
-    assert {f: l0_row[f] for f in FIVE_FIELDS} == selection.SHIPPED_CONFIG, (
-        f"L0's published row does not match selection.SHIPPED_CONFIG: "
-        f"{ {f: l0_row[f] for f in FIVE_FIELDS} } != {selection.SHIPPED_CONFIG}")
+    if l0_row is None:
+        raise RuntimeError('instrument_best_config has no L0 row')
+    if {f: l0_row[f] for f in FIVE_FIELDS} != selection.SHIPPED_CONFIG:
+        raise RuntimeError(
+            f"L0's published row does not match selection.SHIPPED_CONFIG: "
+            f"{ {f: l0_row[f] for f in FIVE_FIELDS} } != {selection.SHIPPED_CONFIG}")
 
     configs_published = defaultdict(int)
     train_series_count = {}

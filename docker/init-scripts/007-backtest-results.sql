@@ -130,6 +130,16 @@ CREATE TABLE IF NOT EXISTS instrument_best_config (
     train_test_gap      DOUBLE PRECISION,
     -- Recorded deliberately: a reader must be able to see that a row is the best of
     -- 270, which is what makes the holdout necessary rather than pedantic.
+    -- NOT MEANINGFUL FOR L0: L0 is SHIPPED_CONFIG, a constant used as-is and
+    -- never selected from any candidate set (see selection.py's module
+    -- docstring, and run_selection.py's build_evidence_rows). L0's row here
+    -- carries the same count as L1's scope '*' guard-survivor count -- the
+    -- pool L1 was actually chosen from, not L0. Read this column as "best of
+    -- N" for L1-L5 only; for L0 it answers a question nobody asked, and a UI
+    -- built on this table should not display it next to L0 the same way it
+    -- does for L1-L5. (The live L0 row still reads 3621, unchanged: this
+    -- column is NOT NULL, so nulling it out would need a schema change, not
+    -- a data fix -- this comment is the mitigation.)
     candidates_considered INTEGER NOT NULL,
 
     -- ── the gate ──

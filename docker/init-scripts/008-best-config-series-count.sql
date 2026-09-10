@@ -12,9 +12,16 @@
 -- field on every L1-L5 winner) and run_selection.py's own evidence_for already
 -- computes the train-side equivalent for L0 via contributors_for (select_best
 -- never runs for L0); neither had a column to land in, so both were discarded
--- before this migration. This is the one field that lets a reader see a
--- winner's concentration without going back to backtest_result and
--- reconstructing the pool by hand.
+-- before this migration. This field measures BREADTH, not concentration: it
+-- counts how many series were pooled, not how much of the pooled gross
+-- profit any single one of them accounts for. L1's train_series_count is 9,
+-- and that same pooled figure is 78% one series (DOGEUSDT -- see the Phase 7
+-- outcome handoff, section 4); this column shows the 9 and says nothing
+-- about the 78%. Seeing concentration still means going back to
+-- backtest_result and computing each contributing series' share of pooled
+-- gross_profit by hand -- that figure has no column anywhere in this table
+-- (see ema_wave/selection.py's _pool docstring for where one would go, what
+-- it would catch, and the measured instances it would have caught).
 --
 -- Additive and idempotent: ADD COLUMN IF NOT EXISTS, safe to apply by hand to a
 -- running stack and safe to re-apply. Mirrors 007's own header. Nullable, no
