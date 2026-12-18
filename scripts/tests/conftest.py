@@ -23,7 +23,27 @@ SCRIPTS_DIR = pathlib.Path(__file__).resolve().parents[1]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-MIGRATION = pathlib.Path(__file__).resolve().parents[2] / 'docker' / 'init-scripts' / '006-instrument-registry.sql'
+# backtest-analyzer/ema_wave -- a sibling repo's plain-module directory (same
+# "not a package" shape as SCRIPTS_DIR above) -- on sys.path too, mirroring
+# run_sweep.py's own two-directory sys.path setup exactly (see its module
+# docstring). Added here, once, rather than as an import-order-dependent side
+# effect of some test module happening to `import run_sweep` first (which
+# would make a cross-repo import in, say, test_results_db.py silently depend
+# on pytest's collection order): task-11-brief.md's boundary test needs
+# `import selection` (backtest-analyzer/ema_wave/selection.py) from
+# test_results_db.py, which otherwise has no reason to load anything
+# analyzer-side.
+EMA_WAVE_DIR = pathlib.Path(__file__).resolve().parents[3] / 'backtest-analyzer' / 'ema_wave'
+if str(EMA_WAVE_DIR) not in sys.path:
+    sys.path.insert(0, str(EMA_WAVE_DIR))
+
+_INIT = pathlib.Path(__file__).resolve().parents[2] / 'docker' / 'init-scripts'
+# Applied in order: 007 references universe_version(id), so 006 must exist first;
+# 008 ALTERs the table 007 creates, so 007 must exist before 008 runs.
+MIGRATIONS = [_INIT / '006-instrument-registry.sql',
+              _INIT / '007-backtest-results.sql',
+              _INIT / '008-best-config-series-count.sql']
+MIGRATION = MIGRATIONS[0]      # kept: test_migration_006 reads this name
 
 # No default DSN, ever -- the real password is a 20-character secret in
 # docker/.env (TIMESCALEDB_PASSWORD), which is git-ignored precisely so it is never
@@ -54,7 +74,8 @@ def scratch_db():
     conn = psycopg2.connect(dsn)
     conn.autocommit = True
     with conn.cursor() as cur:
-        cur.execute(MIGRATION.read_text())
+        for m in MIGRATIONS:
+            cur.execute(m.read_text())
     yield conn
     conn.close()
     with admin.cursor() as cur:
