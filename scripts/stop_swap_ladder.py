@@ -221,22 +221,27 @@ def summarize_arm(arm, runs):
 
 
 def paired_vs_control(arm_runs, control_runs):
-    """Pairs 'random' runs by seed. Runs where either test profit factor is None
-    are not compared."""
+    """Pairs 'random' runs by seed. A pair where either test profit factor is
+    None, or where either PF or their difference is not finite, is excluded from
+    the median and from seeds_better; `excluded` counts those pairs and `of`
+    counts the pairs actually compared."""
     arm_by_seed = {r['seed']: r for r in _random_runs(arm_runs)}
     control_by_seed = {r['seed']: r for r in _random_runs(control_runs)}
     if set(arm_by_seed) != set(control_by_seed):
         raise ValueError(f'seed sets differ: {sorted(set(arm_by_seed) ^ set(control_by_seed))}')
     diffs = []
     better = 0
+    excluded = 0
     for seed in sorted(arm_by_seed):
         a, c = arm_by_seed[seed]['test_pf'], control_by_seed[seed]['test_pf']
-        if a is None or c is None:
+        if a is None or c is None or not math.isfinite(a) or not math.isfinite(c) \
+                or not math.isfinite(a - c):
+            excluded += 1
             continue
-        diffs.append(0.0 if a == c else a - c)  # a == c also covers inf == inf
+        diffs.append(a - c)
         better += a > c
     return {'median_diff': gl.percentile(diffs, 50) if diffs else None,
-            'seeds_better': better, 'of': len(diffs)}
+            'seeds_better': better, 'of': len(diffs), 'excluded': excluded}
 
 
 def assert_arms_differ_only_in_stop(series_inputs_by_arm, control_arm):
@@ -247,17 +252,23 @@ def assert_arms_differ_only_in_stop(series_inputs_by_arm, control_arm):
     control's} (0.0 for the control itself)."""
     control = series_inputs_by_arm[control_arm]
     control_symbols = [si.symbol for si in control]
+
+    def entry(s):
+        return (s['time'], s['signal'], s['signal_type'], s['close'])
+
     fractions = {}
     for arm, inputs in series_inputs_by_arm.items():
         if [si.symbol for si in inputs] != control_symbols:
             raise RuntimeError(f'{arm}: symbols differ from {control_arm}')
         differing = total = 0
         for si, ref in zip(inputs, control):
-            def entry(s):
-                return (s['time'], s['signal'], s['signal_type'], s['close'])
             if [entry(s) for s in si.signals] != [entry(s) for s in ref.signals]:
                 raise RuntimeError(f'{arm}/{si.symbol}: entries (time, signal, signal_type, close) '
                                    f'differ from {control_arm}')
+            for s in si.signals:
+                p = s['sl_price']
+                if p is not None and math.isnan(p):
+                    raise RuntimeError(f'{arm}/{si.symbol}: NaN stop price at {s["time"]}')
             total += len(si.signals)
             differing += sum(1 for s, r in zip(si.signals, ref.signals) if s['sl_price'] != r['sl_price'])
         if arm != control_arm and differing == 0:
@@ -338,44 +349,49 @@ def _read_csv_rows(path):
 
 def export_baseline(conn, exports_dir, symbols):
     """Rebuilds signals.csv (config key of the shipped config) and one candle
-    file per symbol from enriched_klines_backtest. Each file is written to
-    `<name>.tmp` and renamed only after it validated."""
+    file per symbol from enriched_klines_backtest. All-or-nothing: every file is
+    written to `<name>.tmp` and validated first; only when all passed are they
+    renamed into place. On any failure every .tmp written by this call is
+    removed and existing files are left untouched."""
     exports_dir = Path(exports_dir)
     config_key = gl.config_key_and_stop_column(arm_config(CONTROL_ARM))[0]
     signals_path = exports_dir / config_key / 'signals.csv'
-    candle_paths = []
+    pending = []  # (tmp, final)
+    try:
+        with conn.cursor() as cur:
+            statement = (f'COPY (SELECT {replay_sweep.SIGNAL_SELECT} FROM enriched_klines_backtest '
+                         f'WHERE ew_signal IS NOT NULL ORDER BY symbol, interval, open_time) '
+                         f'TO STDOUT WITH CSV HEADER')
+            tmp = _copy_to_file(cur, statement, signals_path)
+            pending.append((tmp, signals_path))
+            rows = _read_csv_rows(tmp)
+            if not rows or tuple(rows[0]) != tuple(replay_sweep.EXPORT_COLUMNS):
+                raise RuntimeError(f'signals export header {rows[0] if rows else None!r} != '
+                                   f'{list(replay_sweep.EXPORT_COLUMNS)!r}')
+            signal_rows = len(rows) - 1
 
-    with conn.cursor() as cur:
-        statement = (f'COPY (SELECT {replay_sweep.SIGNAL_SELECT} FROM enriched_klines_backtest '
-                     f'WHERE ew_signal IS NOT NULL ORDER BY symbol, interval, open_time) '
-                     f'TO STDOUT WITH CSV HEADER')
-        tmp = _copy_to_file(cur, statement, signals_path)
-        rows = _read_csv_rows(tmp)
-        if not rows or tuple(rows[0]) != tuple(replay_sweep.EXPORT_COLUMNS):
-            tmp.unlink()
-            raise RuntimeError(f'signals export header {rows[0] if rows else None!r} != '
-                               f'{list(replay_sweep.EXPORT_COLUMNS)!r}')
-        signal_rows = len(rows) - 1
-        tmp.replace(signals_path)
-
-        for symbol in symbols:
-            path = exports_dir / 'candles' / f"{symbol.replace(':', '_')}_{INTERVAL}.csv"
-            statement = cur.mogrify(
-                "COPY (SELECT open_time, open, high, low, close FROM enriched_klines_backtest "
-                "WHERE symbol = %s AND interval = '1d' ORDER BY open_time) TO STDOUT WITH CSV HEADER",
-                (symbol,))
-            if isinstance(statement, bytes):
-                statement = statement.decode()
-            tmp = _copy_to_file(cur, statement, path)
-            if len(_read_csv_rows(tmp)) < 2:
-                tmp.unlink()
-                raise RuntimeError(f'{symbol}: candle export has no data row')
-            tmp.replace(path)
-            candle_paths.append(path)
+            for symbol in symbols:
+                path = exports_dir / 'candles' / f"{symbol.replace(':', '_')}_{INTERVAL}.csv"
+                statement = cur.mogrify(
+                    "COPY (SELECT open_time, open, high, low, close FROM enriched_klines_backtest "
+                    "WHERE symbol = %s AND interval = '1d' ORDER BY open_time) TO STDOUT WITH CSV HEADER",
+                    (symbol,))
+                if isinstance(statement, bytes):
+                    statement = statement.decode()
+                tmp = _copy_to_file(cur, statement, path)
+                pending.append((tmp, path))
+                if len(_read_csv_rows(tmp)) < 2:
+                    raise RuntimeError(f'{symbol}: candle export has no data row')
+        for tmp, final in pending:
+            tmp.replace(final)
+    except BaseException:
+        for tmp, _final in pending:
+            tmp.unlink(missing_ok=True)
+        raise
 
     return {'signal_rows': signal_rows,
             'signals_sha256': hashlib.sha256(signals_path.read_bytes()).hexdigest(),
-            'candle_files': len(candle_paths)}
+            'candle_files': len(pending) - 1}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

@@ -238,6 +238,20 @@ def test_paired_vs_control():
         ssl.paired_vs_control(runs({1: 1.0, 2: 1.0}), runs({1: 1.0, 3: 1.0}))
 
 
+def test_paired_vs_control_excludes_none_and_infinite_pairs():
+    def runs(pfs):
+        return [_run('random', seed, test_pf=pf) for seed, pf in pfs.items()]
+
+    control = runs({1: 1.0, 2: 1.0, 3: 1.0, 4: 1.0, 5: 1.0})
+    arm = runs({1: None, 2: float('inf'), 3: 1.5, 4: 0.5, 5: 2.0})
+    out = ssl.paired_vs_control(arm, control)
+    assert out['of'] == 3 and out['excluded'] == 2
+    assert out['seeds_better'] == 2
+    assert out['median_diff'] == pytest.approx(0.5)
+    none_left = ssl.paired_vs_control(runs({1: None}), runs({1: 1.0}))
+    assert none_left == {'median_diff': None, 'seeds_better': 0, 'of': 0, 'excluded': 1}
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # assert_arms_differ_only_in_stop
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -292,6 +306,17 @@ def test_assert_arms_differ_only_in_stop_catches_different_entries():
     arms['RECENT_SWING'][0].signals[1]['close'] += 1.0  # entry price differs
     with pytest.raises(RuntimeError):
         ssl.assert_arms_differ_only_in_stop(arms, 'ATR_OFFSET')
+
+
+def test_assert_arms_differ_only_in_stop_raises_on_a_nan_stop():
+    arms = _three_arms()
+    arms['RECENT_SWING'][1].signals[1]['sl_price'] = float('nan')
+    with pytest.raises(RuntimeError, match=r'RECENT_SWING/BBB.*2025-01-02'):
+        ssl.assert_arms_differ_only_in_stop(arms, 'ATR_OFFSET')
+    arms = _three_arms()
+    arms['ATR_OFFSET'][0].signals[0]['sl_price'] = None  # None is allowed; None == None is equal
+    arms['RECENT_SWING'][0].signals[0]['sl_price'] = None
+    assert ssl.assert_arms_differ_only_in_stop(arms, 'ATR_OFFSET')['RECENT_SWING'] == pytest.approx(2 / 6)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -349,7 +374,8 @@ def test_pooled_isolated_uses_pool_stats_and_flags_concentration():
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class _FakeCursor:
-    def __init__(self, signals_text, candle_text):
+    def __init__(self, signals_text, candle_text, empty_candle_symbol=None):
+        self.empty_candle_symbol = empty_candle_symbol
         self.signals_text = signals_text
         self.candle_text = candle_text
         self.statements = []
@@ -365,7 +391,12 @@ class _FakeCursor:
 
     def copy_expert(self, sql, file):
         self.statements.append(sql)
-        file.write(self.signals_text if 'ew_signal IS NOT NULL' in sql else self.candle_text)
+        if 'ew_signal IS NOT NULL' in sql:
+            file.write(self.signals_text)
+        elif self.empty_candle_symbol and f"symbol = '{self.empty_candle_symbol}'" in sql:
+            file.write(self.candle_text.splitlines()[0] + '\n')
+        else:
+            file.write(self.candle_text)
 
 
 class _FakeConn:
@@ -414,3 +445,17 @@ def test_export_baseline_rejects_a_wrong_signals_header(tmp_path):
     cur = _FakeCursor(_signals_text(), 'open_time,open,high,low,close\n')
     with pytest.raises(RuntimeError):
         ssl.export_baseline(_FakeConn(cur), empty_dir, ['BTCUSDT'])
+
+
+def test_export_baseline_leaves_existing_files_untouched_when_a_candle_export_fails(tmp_path):
+    config_key = gl.config_key_and_stop_column(ssl.arm_config(ssl.CONTROL_ARM))[0]
+    existing = tmp_path / config_key / 'signals.csv'
+    existing.parent.mkdir(parents=True)
+    existing.write_text('previous export\n')
+
+    cur = _FakeCursor(_signals_text(), _CANDLES, empty_candle_symbol='XYZ:NVDA')
+    with pytest.raises(RuntimeError):
+        ssl.export_baseline(_FakeConn(cur), tmp_path, ['BTCUSDT', 'XYZ:NVDA'])
+    assert existing.read_text() == 'previous export\n'
+    assert not (tmp_path / 'candles' / 'BTCUSDT_1d.csv').exists()
+    assert [p for p in tmp_path.rglob('*') if p.name.endswith('.tmp')] == []
