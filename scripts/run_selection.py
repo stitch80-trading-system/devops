@@ -42,13 +42,14 @@ PIPELINE
    selection._pool -- the same ratio-of-summed-gross-dollars rule select_best
    itself ranks by, not an average of per-series ratios (see selection.py's
    POOLING ACROSS SERIES section for why that distinction matters).
-4. overrides_verified is set true only where test_profit_factor >= TEST_PF_GATE;
-   never true by default (the schema's own default is false -- see
-   docker/init-scripts/007-backtest-results.sql).
+4. overrides_verified is set true only where test_profit_factor >= TEST_PF_GATE
+   AND independent_trades >= MIN_TEST_TRADES; never true by default (the schema's
+   own default is false -- see docker/init-scripts/007-backtest-results.sql).
 5. persist deletes this run's existing instrument_best_config rows and re-inserts
    the freshly computed ones, in ONE transaction -- exactly run_sweep.py's
    delete-then-insert-per-commit idempotency pattern (see results_db.py's module
-   docstring), so re-running for the same --run-uid is always safe.
+   docstring), so re-running for the same --run-uid is always safe. With
+   --dry-run this step is replaced by a printed diff against the stored rows.
 
 WHY test rows are matched by identity, never by a guard
 ---------------------------------------------------------
@@ -115,11 +116,17 @@ import selection  # noqa: E402  -- backtest-analyzer/ema_wave/selection.py
 # failing long before that drift reached production.
 MIN_TRADES = 20
 
-# The publish gate (spec, task 12b): overrides_verified is true only where the
-# TEST-window pooled profit factor clears this. Never applied to train_profit_factor
-# -- a config's own training score never gates its own publication, only its
-# out-of-sample score does.
+# The publish gate (spec, task 12b): overrides_verified needs the TEST-window pooled
+# profit factor to clear this AND MIN_TEST_TRADES independent test trades. Never
+# applied to train figures -- a config's own training score never gates its own
+# publication, only its out-of-sample score does.
 TEST_PF_GATE = 1.5
+MIN_TEST_TRADES = 20
+
+CONCENTRATION_SIDES = ('train', 'test')
+CONCENTRATION_FIELDS = ('top_series', 'top_series_share', 'ex_top_profit_factor')
+CONCENTRATION_COLUMNS = tuple(f'{side}_{field}' for side in CONCENTRATION_SIDES
+                              for field in CONCENTRATION_FIELDS)
 
 SELECTED_LEVELS = ('L1', 'L2', 'L3', 'L4', 'L5')
 ALL_LEVELS = ('L0',) + SELECTED_LEVELS
@@ -130,9 +137,9 @@ ALL_LEVELS = ('L0',) + SELECTED_LEVELS
 def load_rows(conn, run_id):
     """
     Every aggregate (signal_type IS NULL) train+test backtest_result row for
-    `run_id`, joined to active_universe for family/cluster_id -- the two fields
-    selection.select_best needs that backtest_result does not itself carry (see
-    devops/scripts/run_sweep.py's load_series_registry for the same join key:
+    `run_id`, joined to active_universe for underlying (independent_trades) and
+    family/cluster_id -- the two fields selection.select_best needs that
+    backtest_result does not itself carry (see devops/scripts/run_sweep.py's load_series_registry for the same join key:
     active_universe.storage_symbol/interval to backtest_result.symbol/interval).
 
     signal_type IS NULL and eval_window IN ('train', 'test') are applied here, in
@@ -176,7 +183,7 @@ def load_rows(conn, run_id):
     query = (
         'SELECT br.symbol, br.interval, br.variant, br.stop_strategy, br.filter_mode, '
         'br.filter_threshold, br.entry_toggles, br.eval_window, br.signal_type, '
-        'br.capital_eligible, br.signals, br.metrics, au.family, au.cluster_id '
+        'br.capital_eligible, br.signals, br.metrics, au.family, au.cluster_id, au.underlying '
         'FROM backtest_result br '
         'JOIN active_universe au ON au.storage_symbol = br.symbol AND au.interval = br.interval '
         "WHERE br.run_id = %s AND br.signal_type IS NULL AND br.eval_window IN ('train', 'test') "
@@ -305,6 +312,33 @@ def pooled_return_pct(rows_with_metrics):
     return statistics.mean(row['metrics']['return_pct'] for row in rows_with_metrics)
 
 
+def independent_trades(rows_with_metrics):
+    """Per underlying, the largest trade count among its series, summed. Two
+    listings (or two intervals) of one underlying see the same moves, so they do
+    not add evidence."""
+    largest = {}
+    for row in rows_with_metrics:
+        key = row['underlying']
+        largest[key] = max(largest.get(key, 0), row['metrics']['total'])
+    return sum(largest.values())
+
+
+def _finite_or_none(value):
+    return value if value is not None and math.isfinite(value) else None
+
+
+def concentration_columns(side, rows_with_metrics):
+    """The three {side}_* concentration columns, all None for an empty group
+    (selection.pool_stats raises on one)."""
+    if rows_with_metrics:
+        stats = selection.pool_stats(rows_with_metrics)
+        values = (stats['max_share_series'], stats['max_series_gross_profit_share'],
+                  _finite_or_none(stats['ex_top_profit_factor']))
+    else:
+        values = (None, None, None)
+    return {f'{side}_{field}': value for field, value in zip(CONCENTRATION_FIELDS, values)}
+
+
 def test_rows_index(rows):
     """{(symbol, interval) + 5-field config identity: row} for every eval_window=='test'
     row in `rows`. An identity index, not a guard -- see this module's docstring
@@ -341,8 +375,9 @@ def evidence_for(level, scope_key, config, candidates_considered, train_rows, te
     the same pooling), train_test_gap (train_profit_factor - test_profit_factor;
     positive means training performance was not fully realised out of sample,
     matching the "fell to X out of sample" framing in the task's own controller-
-    level example), and overrides_verified (test_profit_factor >= TEST_PF_GATE,
-    never true by default -- see TEST_PF_GATE).
+    level example), and overrides_verified (test_profit_factor >= TEST_PF_GATE
+    and independent_trades >= MIN_TEST_TRADES, never true by default). The
+    concentration columns come from concentration_columns over the same rows.
 
     train_series_count/test_series_count: how many distinct symbol:interval
     series were actually pooled into train_profit_factor/test_profit_factor --
@@ -406,7 +441,8 @@ def evidence_for(level, scope_key, config, candidates_considered, train_rows, te
     test_series_count = len(matched_test_with_metrics)
 
     gap = (train_pf - test_pf) if (train_pf is not None and test_pf is not None) else None
-    overrides_verified = test_pf is not None and test_pf >= TEST_PF_GATE
+    overrides_verified = (test_pf is not None and test_pf >= TEST_PF_GATE
+                          and independent_trades(matched_test_with_metrics) >= MIN_TEST_TRADES)
 
     return {
         'granularity_level': level,
@@ -431,6 +467,8 @@ def evidence_for(level, scope_key, config, candidates_considered, train_rows, te
         'train_test_gap': gap,
         'candidates_considered': candidates_considered,
         'overrides_verified': overrides_verified,
+        **concentration_columns('train', contributors),
+        **concentration_columns('test', matched_test_with_metrics),
     }
 
 
@@ -463,6 +501,15 @@ def _assert_winner_matches_evidence(level, scope_key, winner, evidence_row):
     if winner['series_count'] != evidence_row['train_series_count']:
         mismatches.append(f"series_count: select_best={winner['series_count']!r} "
                            f"vs evidence_for={evidence_row['train_series_count']!r}")
+    for winner_field, column in (('max_share_series', 'train_top_series'),
+                                 ('max_series_gross_profit_share', 'train_top_series_share'),
+                                 ('ex_top_profit_factor', 'train_ex_top_profit_factor')):
+        expected = winner[winner_field]
+        if winner_field == 'ex_top_profit_factor':
+            expected = _finite_or_none(expected)
+        if expected != evidence_row[column]:
+            mismatches.append(f"{column}: select_best={expected!r} "
+                              f"vs evidence_for={evidence_row[column]!r}")
     if mismatches:
         raise RuntimeError(
             f'{level} {scope_key!r}: select_best winner disagrees with its own independently '
@@ -525,6 +572,7 @@ _INSERT_COLUMNS = (
     'test_signals', 'test_trades', 'test_profit_factor', 'test_return_pct',
     'test_series_count',
     'train_test_gap', 'candidates_considered', 'overrides_verified',
+    *CONCENTRATION_COLUMNS,
 )
 
 _INSERT_SQL = f"INSERT INTO instrument_best_config ({', '.join(_INSERT_COLUMNS)}) VALUES %s"
@@ -570,6 +618,87 @@ def persist(conn, run_id, evidence_rows):
     return n
 
 
+# ── dry run ──────────────────────────────────────────────────────────────
+
+_DIFF_IGNORED = ('id', 'run_id', 'published_at', 'granularity_level', 'scope_key')
+
+
+def load_stored_rows(conn, run_id):
+    """SELECT * so it also works on a table that predates the newest columns."""
+    with conn.cursor() as cur:
+        cur.execute('SELECT * FROM instrument_best_config WHERE run_id = %s', (run_id,))
+        columns = [d[0] for d in cur.description]
+        return [dict(zip(columns, record)) for record in cur.fetchall()]
+
+
+def _same(old, new):
+    if old is not None and new is not None and float in (type(old), type(new)):
+        return math.isclose(old, new, rel_tol=1e-9)
+    return old == new
+
+
+def diff_rows(old_rows, new_rows):
+    """One entry per (granularity_level, scope_key), sorted: status is 'added',
+    'removed', 'changed' or 'unchanged'. A column the old row does not have, or a
+    concentration column on a row stored before migration 009 filled them, goes to
+    newly_recorded and does not make the row 'changed'."""
+    old_by_key = {(r['granularity_level'], r['scope_key']): r for r in old_rows}
+    new_by_key = {(r['granularity_level'], r['scope_key']): r for r in new_rows}
+    diff = []
+    for key in sorted(old_by_key.keys() | new_by_key.keys()):
+        old, new = old_by_key.get(key), new_by_key.get(key)
+        changed, newly_recorded = {}, {}
+        if old is None:
+            status = 'added'
+        elif new is None:
+            status = 'removed'
+        else:
+            unrecorded = {c for c in CONCENTRATION_COLUMNS if old.get('train_top_series') is None}
+            for field, value in new.items():
+                if field in _DIFF_IGNORED:
+                    continue
+                if field not in old or field in unrecorded:
+                    newly_recorded[field] = value
+                elif not _same(old[field], value):
+                    changed[field] = (old[field], value)
+            status = 'changed' if changed else 'unchanged'
+        diff.append({'granularity_level': key[0], 'scope_key': key[1], 'status': status,
+                     'changed': changed, 'newly_recorded': newly_recorded})
+    return diff
+
+
+def _compact(row, side):
+    top, share, ex_top = (row[f'{side}_{field}'] for field in CONCENTRATION_FIELDS)
+    if top is None:
+        return '-'
+    ex = '-' if ex_top is None else f'{ex_top:.3f}'
+    return f'{top} share={share:.2f} ex-top={ex}'
+
+
+def print_dry_run(old_rows, new_rows):
+    diff = diff_rows(old_rows, new_rows)
+    for d in diff:
+        print(f"{d['granularity_level']} {d['scope_key']} {d['status']}")
+        for field, (old, new) in d['changed'].items():
+            print(f'    {field}: {old} -> {new}')
+
+    newly = sorted({field for d in diff for field in d['newly_recorded']})
+    if newly:
+        print(f"newly recorded (not in the stored rows): {', '.join(newly)}")
+
+    print('concentration:')
+    for row in sorted(new_rows, key=lambda r: (r['granularity_level'], r['scope_key'])):
+        print(f"  {row['granularity_level']} {row['scope_key']}: "
+              f"train {_compact(row, 'train')} | test {_compact(row, 'test')}")
+
+    print(', '.join(f"{status}: {sum(d['status'] == status for d in diff)}"
+                    for status in ('added', 'removed', 'changed', 'unchanged')))
+    before, after = (sum(bool(r['overrides_verified']) for r in rows)
+                     for rows in (old_rows, new_rows))
+    print(f'overrides_verified: {before} before, {after} after')
+    print('dry run: nothing was written')
+
+
 # ── CLI ──────────────────────────────────────────────────────────────────
 
 def parse_args(argv=None):
@@ -579,6 +708,8 @@ def parse_args(argv=None):
                         help='backtest_run.run_uid to select from (must already exist -- '
                              'this script never creates a run).')
     parser.add_argument('--dsn', default=None, help='Defaults to REGISTRY_DSN')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='Write nothing; print how the stored rows of this run would change.')
     return parser.parse_args(argv)
 
 
@@ -586,18 +717,24 @@ def _print_summary(evidence_rows):
     for level in ALL_LEVELS:
         level_rows = [row for row in evidence_rows if row['granularity_level'] == level]
         cleared = sum(1 for row in level_rows if row['overrides_verified'])
-        print(f'  {level}: {len(level_rows)} config(s) published, {cleared} cleared the '
-              f'test-PF>={TEST_PF_GATE} gate', file=sys.stderr)
+        print(f'  {level}: {len(level_rows)} config(s) published, {cleared} cleared the gate '
+              f'(test PF>={TEST_PF_GATE} and >={MIN_TEST_TRADES} independent test trades)',
+              file=sys.stderr)
 
 
 def main(argv=None) -> int:
     args = parse_args(argv)
     conn = registry_db.connect(args.dsn)
     try:
+        if args.dry_run:
+            conn.set_session(readonly=True)   # before any query: a write is impossible
         run_id = resolve_run_id(conn, args.run_uid)
         print(f'run_id = {run_id} (run_uid={args.run_uid!r})', file=sys.stderr)
 
         evidence_rows = build_evidence_rows(conn, run_id)
+        if args.dry_run:
+            print_dry_run(load_stored_rows(conn, run_id), evidence_rows)
+            return 0
         n = persist(conn, run_id, evidence_rows)
 
         print(f'DONE: {n} instrument_best_config rows written for run_id={run_id}',

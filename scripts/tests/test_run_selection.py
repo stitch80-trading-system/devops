@@ -25,6 +25,8 @@ exactly that, and duplicating it here would be the same "same rule written
 twice" mistake conftest.py's own docstring warns about.
 """
 import math
+import os
+import pathlib
 from datetime import date
 
 import psycopg2.extras
@@ -43,7 +45,8 @@ import selection
 def _row(symbol='BTCUSDT', interval='1d', variant='V1-SL', stop='ATR_OFFSET',
          mode='NONE', thr=None, toggles='E,M,R', window='train', signal_type=None,
          pf=1.5, trades=50, signals=None, family='crypto', cluster='majors',
-         capital_eligible=True, return_pct=10.0, gross_profit=None, gross_loss=None):
+         capital_eligible=True, return_pct=10.0, gross_profit=None, gross_loss=None,
+         underlying=None):
     """
     Shaped exactly like backtest-analyzer/tests/test_selection.py's own `_row`
     (same field names/defaults) PLUS `signals` and `return_pct`, which
@@ -68,7 +71,7 @@ def _row(symbol='BTCUSDT', interval='1d', variant='V1-SL', stop='ATR_OFFSET',
             'stop_strategy': stop, 'filter_mode': mode, 'filter_threshold': thr,
             'entry_toggles': toggles, 'eval_window': window, 'signal_type': signal_type,
             'family': family, 'cluster_id': cluster, 'capital_eligible': capital_eligible,
-            'signals': signals,
+            'signals': signals, 'underlying': underlying or symbol,
             'metrics': {'profit_factor': pf, 'total': trades, 'return_pct': return_pct,
                         'gross_profit': gross_profit, 'gross_loss': gross_loss}}
 
@@ -394,6 +397,111 @@ def test_evidence_for_test_series_count_never_exceeds_train_series_count():
     assert ev['test_series_count'] == 1
 
 
+# ── pure logic: the independent-test-trades minimum ──────────────────────
+
+def _flag(test_series, pf=2.0):
+    """overrides_verified for test rows given as (symbol, underlying, trades)."""
+    train = [_row(symbol=sym, underlying=und) for sym, und, _ in test_series]
+    idx = run_selection.test_rows_index(
+        [_row(symbol=sym, underlying=und, window='test', pf=pf, trades=n)
+         for sym, und, n in test_series])
+    level, scope = ('L5', f'{train[0]["symbol"]}:1d') if len(train) == 1 else ('L2', '1d')
+    return run_selection.evidence_for(level, scope, SHIPPED, 1, train, idx)['overrides_verified']
+
+
+def test_flag_needs_20_test_trades():
+    assert _flag([('BTCUSDT', 'BTC', 19)]) is False
+    assert _flag([('BTCUSDT', 'BTC', 20)]) is True
+
+
+def test_flag_counts_two_listings_of_one_underlying_once():
+    assert _flag([('ARB', 'ARB', 14), ('ARBUSDT', 'ARB', 13)]) is False
+    assert _flag([('ARB', 'ARB', 20), ('ARBUSDT', 'ARB', 5)]) is True
+
+
+def test_flag_adds_up_different_underlyings():
+    assert _flag([('BTCUSDT', 'BTC', 10), ('ETHUSDT', 'ETH', 10)]) is True
+
+
+def test_flag_still_needs_the_profit_factor_gate():
+    assert _flag([('BTCUSDT', 'BTC', 500)], pf=1.49) is False
+
+
+def test_independent_trades_of_nothing_is_zero():
+    assert run_selection.independent_trades([]) == 0
+
+
+# ── pure logic: concentration columns ────────────────────────────────────
+
+_CONCENTRATION = tuple(f'{side}_{name}' for side in ('train', 'test')
+                       for name in ('top_series', 'top_series_share', 'ex_top_profit_factor'))
+
+
+def _l2_evidence(train, test):
+    return run_selection.evidence_for('L2', '1d', SHIPPED, len(train), train,
+                                       run_selection.test_rows_index(test))
+
+
+def test_concentration_columns_on_both_windows():
+    ev = _l2_evidence(
+        [_row(symbol='AAA', gross_profit=300, gross_loss=100),
+         _row(symbol='BBB', gross_profit=100, gross_loss=100)],
+        [_row(symbol='AAA', window='test', gross_profit=40, gross_loss=80),
+         _row(symbol='BBB', window='test', gross_profit=160, gross_loss=100)])
+    assert [ev[k] for k in _CONCENTRATION] == ['AAA:1d', 0.75, 1.0, 'BBB:1d', 0.8, 0.5]
+
+
+def test_concentration_single_series_has_no_ex_top_and_an_empty_test_side_is_all_none():
+    ev = _l2_evidence([_row(symbol='AAA')], [])
+    assert [ev[k] for k in _CONCENTRATION] == ['AAA:1d', 1.0, None, None, None, None]
+
+
+def test_concentration_ex_top_without_remaining_losses_is_none():
+    ev = _l2_evidence([_row(symbol='AAA', gross_profit=300, gross_loss=100),
+                       _row(symbol='BBB', gross_profit=100, gross_loss=0)], [])
+    assert ev['train_top_series'] == 'AAA:1d'
+    assert ev['train_ex_top_profit_factor'] is None
+
+
+# ── pure logic: diff_rows ────────────────────────────────────────────────
+
+def test_diff_rows_reports_all_four_statuses_in_level_scope_order():
+    old = [_evidence(scope_key='C:1d', id=7, run_id=1, published_at='x'),
+           _evidence(scope_key='B:1d', train_profit_factor=1.8),
+           _evidence(scope_key='A:1d')]
+    new = [_evidence(scope_key='D:1d'),
+           _evidence(scope_key='C:1d', train_profit_factor=1.8 * (1 + 1e-12)),
+           _evidence(scope_key='B:1d', train_profit_factor=1.9, overrides_verified=False),
+           _evidence(granularity_level='L1', scope_key='*')]
+    diff = run_selection.diff_rows(old, new)
+    assert [(d['granularity_level'], d['scope_key'], d['status']) for d in diff] == [
+        ('L1', '*', 'added'), ('L5', 'A:1d', 'removed'), ('L5', 'B:1d', 'changed'),
+        ('L5', 'C:1d', 'unchanged'), ('L5', 'D:1d', 'added')]
+    assert diff[2]['changed'] == {'train_profit_factor': (1.8, 1.9),
+                                  'overrides_verified': (True, False)}
+
+
+def test_diff_rows_null_concentration_from_before_009_is_newly_recorded():
+    old = _evidence(**{c: None for c in run_selection.CONCENTRATION_COLUMNS})
+    [d] = run_selection.diff_rows([old], [_evidence()])
+    assert d['status'] == 'unchanged'
+    assert 'train_top_series' in d['newly_recorded']
+
+
+def test_diff_rows_a_recorded_concentration_that_moved_is_changed():
+    [d] = run_selection.diff_rows([_evidence(train_top_series_share=0.4)],
+                                  [_evidence(train_top_series_share=0.1)])
+    assert d['changed'] == {'train_top_series_share': (0.4, 0.1)}
+
+
+def test_diff_rows_a_column_the_old_row_lacks_is_newly_recorded_not_changed():
+    old = {k: v for k, v in _evidence().items() if k not in run_selection.CONCENTRATION_COLUMNS}
+    [d] = run_selection.diff_rows([old], [_evidence()])
+    assert d['status'] == 'unchanged'
+    assert d['changed'] == {}
+    assert set(d['newly_recorded']) == set(run_selection.CONCENTRATION_COLUMNS)
+
+
 # ══════════════════════════════════════════════════════════════════════════
 # DB-touching: load_rows, persist/delete_run_rows/insert_evidence_rows,
 # build_evidence_rows. results_db.py's own testing style (real scratch_db).
@@ -406,7 +514,7 @@ def _seed_universe_version(conn):
 
 
 def _seed_listing(conn, symbol, family='crypto', cluster_id='majors', costs_modelled=True,
-                   venue='binance'):
+                   venue='binance', underlying=None):
     """One instrument + one listing for `symbol` (storage_symbol == api_symbol ==
     underlying, for simplicity -- nothing in these tests depends on them differing).
     Returns listing_id; call _seed_member separately per interval, since a real
@@ -416,7 +524,7 @@ def _seed_listing(conn, symbol, family='crypto', cluster_id='majors', costs_mode
     with conn.cursor() as cur:
         cur.execute(
             'INSERT INTO instrument (underlying, family, cluster_id, display_name) '
-            'VALUES (%s, %s, %s, %s) RETURNING id', (symbol, family, cluster_id, symbol))
+            'VALUES (%s, %s, %s, %s) RETURNING id', (underlying or symbol, family, cluster_id, symbol))
         instrument_id = cur.fetchone()[0]
         cur.execute(
             'INSERT INTO listing (instrument_id, venue, api_symbol, storage_symbol, '
@@ -472,6 +580,17 @@ def test_load_rows_joins_family_and_cluster_id_from_active_universe(clean):
     assert rows[0]['family'] == 'crypto'
     assert rows[0]['cluster_id'] == 'majors'
     assert rows[0]['symbol'] == 'BTCUSDT' and rows[0]['interval'] == '1d'
+
+
+def test_load_rows_returns_the_underlying_not_the_storage_symbol(clean):
+    version_id = _seed_universe_version(clean)
+    listing = _seed_listing(clean, 'XYZ:AAPL', underlying='AAPL')
+    _seed_member(clean, version_id, listing, '1d')
+    run_id = _open_run(clean, 't-load-underlying')
+    results_db.insert_results(clean, run_id, [_bt_row(run_id=run_id, symbol='XYZ:AAPL')])
+    clean.commit()
+
+    assert [r['underlying'] for r in run_selection.load_rows(clean, run_id)] == ['AAPL']
 
 
 def test_load_rows_handles_a_colon_in_the_storage_symbol(clean):
@@ -588,8 +707,12 @@ def _evidence(**overrides):
         'filter_mode': 'NONE', 'filter_threshold': None, 'entry_toggles': 'E,M,R',
         'train_signals': 45, 'train_trades': 40, 'train_profit_factor': 1.8,
         'train_return_pct': 12.0, 'train_series_count': 1,
+        'train_top_series': 'BTCUSDT:1d', 'train_top_series_share': 1.0,
+        'train_ex_top_profit_factor': None,
         'test_signals': 28, 'test_trades': 25,
         'test_profit_factor': 1.6, 'test_return_pct': 9.0, 'test_series_count': 1,
+        'test_top_series': 'BTCUSDT:1d', 'test_top_series_share': 1.0,
+        'test_ex_top_profit_factor': None,
         'train_test_gap': 0.2,
         'candidates_considered': 270, 'overrides_verified': True,
     }
@@ -599,7 +722,10 @@ def _evidence(**overrides):
 
 def test_persist_round_trips_every_column(clean):
     run_id = _open_run(clean, 't-persist-roundtrip')
-    n = run_selection.persist(clean, run_id, [_evidence(train_series_count=27, test_series_count=19)])
+    n = run_selection.persist(clean, run_id, [_evidence(
+        train_series_count=27, test_series_count=19,
+        train_top_series='ARB:1d', train_top_series_share=0.25, train_ex_top_profit_factor=1.4,
+        test_top_series='XYZ:AAPL:4h', test_top_series_share=0.5, test_ex_top_profit_factor=1.1)])
     assert n == 1
     with clean.cursor() as cur:
         cur.execute(
@@ -607,11 +733,14 @@ def test_persist_round_trips_every_column(clean):
             'filter_mode, filter_threshold, entry_toggles, train_signals, train_trades, '
             'train_profit_factor, train_return_pct, train_series_count, test_signals, '
             'test_trades, test_profit_factor, test_return_pct, test_series_count, '
-            'train_test_gap, candidates_considered, '
-            'overrides_verified FROM instrument_best_config WHERE run_id = %s', (run_id,))
+            'train_test_gap, candidates_considered, overrides_verified, '
+            'train_top_series, train_top_series_share, train_ex_top_profit_factor, '
+            'test_top_series, test_top_series_share, test_ex_top_profit_factor '
+            'FROM instrument_best_config WHERE run_id = %s', (run_id,))
         got = cur.fetchone()
     assert got == ('L5', 'BTCUSDT:1d', 'BTCUSDT', '1d', 'V1-SL', 'ATR_OFFSET', 'NONE', None,
-                    'E,M,R', 45, 40, 1.8, 12.0, 27, 28, 25, 1.6, 9.0, 19, 0.2, 270, True)
+                    'E,M,R', 45, 40, 1.8, 12.0, 27, 28, 25, 1.6, 9.0, 19, 0.2, 270, True,
+                    'ARB:1d', 0.25, 1.4, 'XYZ:AAPL:4h', 0.5, 1.1)
 
 
 def test_persist_stores_null_profit_factor_and_gap_without_crashing(clean):
@@ -915,6 +1044,125 @@ def test_build_evidence_rows_self_proof_passes_silently_on_real_agreeing_data(cl
 
     evidence = run_selection.build_evidence_rows(clean, run_id)  # must not raise
     assert any(ev['granularity_level'] == 'L1' for ev in evidence)
+
+
+def test_build_evidence_rows_self_proof_covers_the_concentration_figures(monkeypatch, clean):
+    real_select_best = selection.select_best
+
+    def _corrupting_select_best(rows, level, min_trades=20):
+        winners = real_select_best(rows, level, min_trades)
+        for winner in winners.values():
+            winner['max_series_gross_profit_share'] -= 0.1
+        return winners
+
+    monkeypatch.setattr(selection, 'select_best', _corrupting_select_best)
+    version_id = _seed_universe_version(clean)
+    _seed_member(clean, version_id, _seed_listing(clean, 'BTCUSDT'), '1d')
+    run_id = _open_run(clean, 't-self-proof-share')
+    results_db.insert_results(clean, run_id, [_bt_row(run_id=run_id)])
+    clean.commit()
+
+    with pytest.raises(RuntimeError, match='top_series_share'):
+        run_selection.build_evidence_rows(clean, run_id)
+
+
+# ── --dry-run ─────────────────────────────────────────────────────────────
+
+def _stored_run(conn, run_uid):
+    """A run with persisted rows, one of them then edited so the diff has something to say."""
+    version_id = _seed_universe_version(conn)
+    _seed_member(conn, version_id, _seed_listing(conn, 'BTCUSDT'), '1d')
+    run_id = _open_run(conn, run_uid)
+    # test PF 1.2: under the gate, so the recomputed flag is False
+    results_db.insert_results(conn, run_id, [
+        _bt_row(run_id=run_id),
+        _bt_row(run_id=run_id, eval_window='test',
+                metrics={'total': 40, 'profit_factor': 1.2, 'return_pct': 3.0,
+                         'gross_profit': 48.0, 'gross_loss': 40.0})])
+    conn.commit()
+    run_selection.persist(conn, run_id, run_selection.build_evidence_rows(conn, run_id))
+    with conn.cursor() as cur:
+        cur.execute("UPDATE instrument_best_config SET overrides_verified = TRUE "
+                    "WHERE run_id = %s AND granularity_level = 'L1'", (run_id,))
+    return run_id
+
+
+def _stored_rows(conn, run_id):
+    with conn.cursor() as cur:
+        cur.execute('SELECT * FROM instrument_best_config WHERE run_id = %s ORDER BY id', (run_id,))
+        return cur.fetchall()
+
+
+def _scratch_dsn(conn):
+    return os.environ['REGISTRY_ADMIN_DSN'].rsplit('/', 1)[0] + '/' + conn.info.dbname
+
+
+def _dry_run(conn, run_uid):
+    assert run_selection.main(['--run-uid', run_uid, '--dry-run', '--dsn', _scratch_dsn(conn)]) == 0
+
+
+def test_main_dry_run_prints_the_diff_and_writes_nothing(clean, capsys):
+    run_id = _stored_run(clean, 't-dry-run')
+    before = _stored_rows(clean, run_id)
+    capsys.readouterr()
+
+    _dry_run(clean, 't-dry-run')
+
+    assert _stored_rows(clean, run_id) == before      # ids included
+    out = capsys.readouterr().out
+    assert 'L1 * changed\n    overrides_verified: True -> False\n' in out
+    assert 'L0 * unchanged' in out
+    assert 'BTCUSDT:1d' in out
+    assert 'overrides_verified: 1 before, 0 after' in out
+    assert out.rstrip().endswith('nothing was written')
+
+
+def test_main_dry_run_works_before_migration_009(clean, capsys):
+    run_id = _stored_run(clean, 't-dry-run-pre-009')
+    migration = (pathlib.Path(__file__).resolve().parents[2]
+                 / 'docker' / 'init-scripts' / '009-best-config-concentration.sql')
+    with clean.cursor() as cur:
+        cur.execute('ALTER TABLE instrument_best_config '
+                    + ', '.join(f'DROP COLUMN {c}' for c in _CONCENTRATION))
+    try:
+        before = _stored_rows(clean, run_id)
+        capsys.readouterr()
+        _dry_run(clean, 't-dry-run-pre-009')
+        assert _stored_rows(clean, run_id) == before
+    finally:
+        with clean.cursor() as cur:
+            cur.execute(migration.read_text())
+    out = capsys.readouterr().out
+    assert 'newly recorded' in out
+    assert 'L0 * unchanged' in out
+
+
+def test_main_dry_run_cannot_write_even_if_the_code_tries(clean, monkeypatch):
+    run_id = _stored_run(clean, 't-dry-run-read-only')
+    before = _stored_rows(clean, run_id)
+
+    def _writes(conn, run_id):
+        with conn.cursor() as cur:
+            cur.execute('DELETE FROM instrument_best_config WHERE run_id = %s', (run_id,))
+        conn.commit()
+        return []
+
+    monkeypatch.setattr(run_selection, 'load_stored_rows', _writes)
+    with pytest.raises(psycopg2.errors.ReadOnlySqlTransaction):
+        _dry_run(clean, 't-dry-run-read-only')
+    assert _stored_rows(clean, run_id) == before
+
+
+def test_main_keeps_the_old_rows_when_the_insert_fails(clean, monkeypatch):
+    """Goes through main() because `clean` is autocommit: only main's own
+    connection shows whether the delete and the insert share a transaction."""
+    run_id = _stored_run(clean, 't-failed-write')
+    before = _stored_rows(clean, run_id)
+    monkeypatch.setattr(run_selection, '_INSERT_SQL',
+                        run_selection._INSERT_SQL.replace('train_top_series,', 'no_such_column,'))
+    with pytest.raises(psycopg2.errors.UndefinedColumn):
+        run_selection.main(['--run-uid', 't-failed-write', '--dsn', _scratch_dsn(clean)])
+    assert _stored_rows(clean, run_id) == before
 
 
 # ── CLI glue ──────────────────────────────────────────────────────────────
