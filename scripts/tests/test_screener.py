@@ -4,93 +4,46 @@ and never touch a venue or a database for that part of the suite. One test per
 filter (a candidate failing exactly that filter, everything else baseline-passing,
 per BASELINE/_candidate() below), then one boundary test per numeric threshold
 (min_* inclusive, max_* inclusive -- an off-by-one here silently changes the
-universe), then the shared baseline's own passing test and the purity test, both
-given verbatim in the task brief. exclude_hourly_funding is a switch, not a
+universe), then the shared baseline's own passing test and the purity test.
+exclude_hourly_funding is a switch, not a
 numeric threshold, so it gets a negative test but no boundary test.
 
-Fix round 1 adds a third screen() outcome, unscreenable, for a candidate missing
-(None) an active filter's input -- one test per field that can now be None
-(oi_usd, funding_sd, ann_vol_pct, efficiency_ratio, history_days), each built from
-the SAME passing BASELINE with exactly that one field overridden to None, so a
-pass on every other filter can't mask the None causing the refusal. Plus: the
-exclude_hourly_funding on/off pair proving an INACTIVE filter never demands its
-own input (the case a naive "any None => refuse" implementation gets wrong), a
-multiple-missing-inputs test, and a priority test proving unscreenable pre-empts
-a real rejection on some other filter rather than co-existing with one.
+A third screen() outcome, unscreenable, covers a candidate missing (None) an active
+filter's input: one test per field that can be None (oi_usd, funding_sd, ann_vol_pct,
+efficiency_ratio, history_days), each built from the SAME passing BASELINE with
+exactly that one field overridden, so a pass on every other filter can't mask the
+None causing the refusal. Plus: the exclude_hourly_funding on/off pair proving an
+INACTIVE filter never demands its own input (the case a naive "any None => refuse"
+implementation gets wrong), a multiple-missing-inputs test, and a priority test
+proving unscreenable pre-empts a real rejection on some other filter.
 
-_annualised_funding_sd() and _ann_vol_and_efficiency() -- the two new pure
-computations fix round 1 adds -- each get a test against a hand-derived expected
-value (not against the function's own output) from a small, symmetric synthetic
-series where the population standard deviation is obvious by inspection.
+_annualised_funding_sd() and _ann_vol_and_efficiency() are each tested against a
+hand-derived expected value (not against the function's own output) from a small,
+symmetric synthetic series where the population standard deviation is obvious by
+inspection. efficiency_ratio's algebraic extremes are computed by hand (a monotonic
+ramp is exactly 1.0, a round trip is exactly 0.0), and one test proves that
+efficiency_ratio and ann_vol_pct are sliced from independent window constants, built
+so the two windows give provably different answers.
 
 fetch_binance()/fetch_hyperliquid() get parsing tests against a response shape
 verified live (see screener.py's module docstring) -- cheap insurance against a
-KeyError before a real live run spends API calls. Fix round 1 adds: the four new
-Binance calls (fundingInfo, openInterest, fundingRate, klines) to the existing
-parsing test, a second Binance test pinning the fundingInfo "symbol present ->
-hourly" branch (the first test's canned response covers "absent -> not hourly"),
-a --limit test per venue proving the cap is applied BEFORE Binance's expensive
-per-symbol calls (the canned-response dict deliberately has no entry for the
-excluded symbol's per-symbol URLs, so a bug that fetches it anyway KeyErrors
-instead of silently passing), and a non-ASCII-symbol test: the first full live
-run of this round's fetch_binance() crashed with UnicodeEncodeError on a real,
-currently-live Binance perpetual whose symbol contains CJK characters, because
-the per-symbol URLs interpolated the raw symbol instead of percent-encoding it.
-That test's canned-response dict is keyed by the PERCENT-ENCODED url, so a
-regression back to the raw symbol KeyErrors instead of silently passing.
+KeyError before a real run spends API calls. They cover the funding-interval list, a
+--limit test per venue proving the cap is applied BEFORE Binance's expensive
+per-symbol calls (the canned-response dict deliberately has no entry for the excluded
+symbol's URLs, so fetching it anyway raises KeyError), a non-ASCII symbol (a live
+Binance perpetual's symbol contains CJK characters, which must be percent-encoded in
+per-symbol URLs), and admission of TRADIFI_PERPETUAL contracts.
 
-write_draft() is tested against scratch_db/clean from conftest.py (shared with
-test_migration_006.py and test_registry_seed.py), with its own minimal
-_instrument()/_listing() helpers -- not imported from test_migration_006.py,
-which keeps them module-private the same way that file does; conftest.py itself
-is not touched, per the task's constraints. Fix round 1 adds three tests for the
-new upfront UnscreenableRun guard: one candidate unscreenable, several candidates
-unscreenable across different filters (the message must name each filter and its
-own count), and zero candidates screened.
+_funding_periods_per_year() is checked against hand-computed values for 1h, 4h and
+8h (8760/2190/1095): only 4h distinguishes the real formula from "hourly, else 8h",
+and only 4h distinguishes "== 1" from "< 8" for exclude_hourly_funding.
 
-Fix round 2 corrects a defect in round 1's own instructions, not in its code
-structure: efficiency_ratio and ann_vol_pct shared one CORRELATION_WINDOW_DAYS
-(136-day) window, which crushed efficiency_ratio toward zero for almost every real
-symbol (Kaufman's ER decays roughly as 1/sqrt(N) over a long enough window unless a
-symbol trends monotonically the whole time). New tests: efficiency_ratio's
-algebraic extremes computed by hand -- a monotonic ramp is exactly 1.0, a
-round-trip back to the start is exactly 0.0 -- a test proving efficiency_ratio and
-ann_vol_pct are sliced from their own, independent window constants (built so the
-two windows give provably different answers, so re-merging the constants in either
-direction fails it), and a test proving funding_apr's annualisation now honours
-is_hourly_funding the same way funding_sd's already did.
+_unevaluated_symbols() is tested for an active-universe listing that never became a
+candidate, distinct from rejected and unscreenable.
 
-Fix round 3 fixes the defect it flagged at the end of round 2 (fetch_binance()
-silently excluding every Binance TRADIFI_PERPETUAL listing -- every equity/
-commodity/index listing in the seeded universe) and then generalises it: a new
-outcome, unevaluated, for an active-universe listing that never became a
-candidate at all, distinct from rejected and from unscreenable. New tests:
-one proving a TRADIFI_PERPETUAL symbol is now admitted by fetch_binance() (built
-alongside a PERPETUAL and a non-TRADING symbol in the SAME fixture, so it cannot
-pass under a filter that accepts everything or one that still excludes
-TRADIFI_PERPETUAL); a pure test of _unevaluated_symbols() proving an
-active-universe symbol absent from the candidate list is reported as
-unevaluated and appears in none of passed/rejected_by/unscreenable_by; a
-disjointness test with one candidate in each of the four outcomes; and a
-write_draft() test proving it refuses, naming the listing, while one is
-unevaluated -- the same shape as the pre-existing unscreenable refusal.
-
-Fix round 4 fixes the defect round 3 flagged but explicitly left out of its own
-scope: is_hourly_funding's periods_per_year was a binary (24*365 if hourly else
-3*365, i.e. assumed 8h) even though fundingInfo reports a real, explicit
-interval for every TRADING+USDT symbol on the venue -- collapsing every
-4h-funding symbol (417 of 528 live ordinary PERPETUAL contracts, 24 of 190
-TRADIFI_PERPETUAL) into the 8h branch and understating its funding_apr/
-funding_sd by exactly 2x. New tests: _funding_periods_per_year() against
-hand-computed values for 1h/4h/8h (8760/2190/1095 -- a fixture using only 8h
-would pass under the old binary unchanged); a fetch_binance() test pinning that
-a 4h symbol's funding_apr is exactly double what the same raw rate produced
-under the old assumed-8h path; a test proving exclude_hourly_funding still
-rejects only a genuinely-hourly candidate among real 1h/4h/8h candidates, not
-anything merely shorter than 8h (a fixture using only 1h/8h cannot tell "==1"
-apart from "<8"); and a test proving a candidate whose funding interval is
-present but unusable resolves to None and is unscreenable for every filter
-that needs it, never silently defaulted to 8h.
+write_draft() is tested against scratch_db/clean from conftest.py, with its own
+minimal _instrument()/_listing() helpers. It must refuse when a candidate is
+unscreenable, when zero candidates were screened, and while a listing is unevaluated.
 """
 import json
 import math
@@ -134,12 +87,12 @@ def _candidate(symbol, **overrides):
         'ann_vol_pct': 60.0,
         'efficiency_ratio': 0.45,
         'is_hourly_funding': False,
-        # Fix round 3: never read by screen() itself (see FILTER_NAMES), but part
+        # Never read by screen() itself (see FILTER_NAMES), but part
         # of the candidate dict contract now that fetch_binance()/
         # fetch_hyperliquid() both always set it -- kept here too so
         # set(c) == set(BASELINE) in the fetch-parsing tests stays meaningful.
         'contract_type': 'PERPETUAL',
-        # Fix round 4: likewise never read by screen() itself -- is_hourly_funding
+        # Likewise never read by screen() itself -- is_hourly_funding
         # above is what the eight filters see -- but part of the candidate dict
         # contract now that fetch_binance()/fetch_hyperliquid() both always set
         # it. 8.0 (not hourly), consistent with is_hourly_funding=False above.
@@ -159,7 +112,7 @@ HIGH_FUNDING_SD = _candidate('HIGHFSD', funding_sd=35.01)
 HIGH_ANN_VOL = _candidate('HIGHVOL', ann_vol_pct=160.01)
 HOURLY_FUNDING = _candidate('HOURLY', is_hourly_funding=True)
 
-# Fix round 1: one None fixture per field that can now be unmeasured, each built
+# One None fixture per field that can be unmeasured, each built
 # from the same passing BASELINE shape via a single override -- see _candidate()'s
 # own docstring for why that matters here too.
 NO_OI = _candidate('NOOI', oi_usd=None)
@@ -174,7 +127,7 @@ def _explode(*args, **kwargs):
     raise AssertionError('screen() must never call urlopen -- it is supposed to be pure')
 
 
-# ── Given verbatim in the task brief ──────────────────────────────────────────
+# ── Baseline and purity ────────────────────────────────────────────────────────
 
 def test_a_passing_candidate_passes_all_seven():
     """The negative tests below all share one passing baseline; if the baseline
@@ -302,7 +255,7 @@ def test_max_ann_vol_pct_boundary_is_inclusive_at_the_threshold():
     assert result.rejected_by == {'max_ann_vol_pct': ['ABOVEAVOL']}
 
 
-# ── Extra correctness tests, beyond what the brief lists explicitly ──────────
+# ── Extra correctness tests, beyond what the specification lists ──────────
 
 def test_max_abs_funding_apr_rejects_a_large_negative_value_too():
     """abs() must actually be applied: a naive `funding_apr <= max` check (no abs())
@@ -333,8 +286,8 @@ def test_screened_count_counts_every_candidate_not_just_the_passing_ones():
     assert len(result.passed) == 1
 
 
-# ── Fix round 1: unscreenable -- a candidate missing an ACTIVE filter's input is
-# neither passed nor rejected. One test per field that can now be None, each
+# ── Unscreenable: a candidate missing an ACTIVE filter's input is
+# neither passed nor rejected. One test per field that can be None, each
 # built from the passing BASELINE with exactly that field overridden, so a pass
 # on every other filter can't mask the None causing the refusal. ─────────────
 
@@ -415,7 +368,7 @@ def test_screened_count_includes_unscreenable_candidates():
     assert len(result.passed) == 1
 
 
-# ── Fix round 3: unevaluated -- a fourth outcome, but not one screen() itself
+# ── Unevaluated: a fourth outcome, but not one screen() itself
 # produces. It describes an active-universe listing that never reached screen()
 # as a candidate at all, so _unevaluated_symbols() is tested directly here
 # against a hand-built active_symbols set, not via a live fetch. ────────────
@@ -423,8 +376,7 @@ def test_screened_count_includes_unscreenable_candidates():
 def test_an_active_universe_listing_never_fetched_is_reported_as_unevaluated():
     """'ZZZGHOST' is in the (hand-built) active universe but was never in the
     list screen() was given -- not rejected, not unscreenable, simply absent.
-    Asserted against all four sets, per this round's own fixture-degeneracy
-    rule, so a future edit cannot quietly reclassify it into one of the other
+    Asserted against all four sets, so a future edit cannot quietly reclassify it into one of the other
     three instead of leaving it as unevaluated."""
     result = screener.screen([BASELINE, LOW_OI, NO_OI], FILTERS)
     active_symbols = {BASELINE['symbol'], LOW_OI['symbol'], NO_OI['symbol'], 'ZZZGHOST'}
@@ -466,11 +418,8 @@ def test_passed_rejected_unscreenable_and_unevaluated_are_pairwise_disjoint():
             assert all_sets[i].isdisjoint(all_sets[j]), (all_sets[i], all_sets[j])
 
 
-# ── Fix round 1: the two new pure computations, each checked against a
-# hand-derived expected value -- not against the function's own output. Fix round
-# 2 adds efficiency_ratio's algebraic extremes, a test pinning that it and
-# ann_vol_pct read their own independent window constants, and a funding_apr
-# annualisation test below in the fetch_binance() section. ───────────────────────
+# ── The pure computations, each checked against a hand-derived expected value, not
+# against the function's own output. ────────────────────────────────────────
 
 def test_annualised_funding_sd_matches_a_hand_computed_value():
     """Two funding events, rates 1% and 3% (0.01 and 0.03, as Binance reports
@@ -506,7 +455,7 @@ def test_ann_vol_and_efficiency_is_none_with_fewer_than_two_closes():
     assert screener._ann_vol_and_efficiency([]) == (None, None)
 
 
-# ── Fix round 2: efficiency_ratio's algebraic extremes, computed by hand from its
+# ── efficiency_ratio's algebraic extremes, computed by hand from its
 # definition (net displacement over total path), and independent of any window
 # constant since both series below are far shorter than EFFICIENCY_RATIO_WINDOW_DAYS. ──
 
@@ -540,8 +489,8 @@ def _hand_efficiency_ratio(closes):
 
 def test_efficiency_ratio_and_volatility_use_their_own_window_constants():
     """Guards against re-merging ann_vol_pct's and efficiency_ratio's windows back
-    into one shared constant -- fix round 1's actual defect (see the module
-    docstring's "Fix round 2" paragraph). Built at CORRELATION_WINDOW_DAYS's real
+    into one shared constant (see screener.py's "Two measurement windows"
+    paragraph). Built at CORRELATION_WINDOW_DAYS's real
     length with a shape where the TRAILING EFFICIENCY_RATIO_WINDOW_DAYS days are
     themselves a clean monotonic ramp (hand ER = 1.0) while the FULL window is a
     choppy sawtooth for most of its length (hand ER far below 1.0) -- so the two
@@ -586,10 +535,10 @@ def test_efficiency_ratio_and_volatility_use_their_own_window_constants():
     assert ann_vol_pct != pytest.approx(expected_ann_vol_pct_if_wrongly_narrowed)
 
 
-# ── Fix round 4: periods_per_year, a third pure computation, checked the same
+# ── periods_per_year, a third pure computation, checked the same
 # way as the two above -- against hand-derived values, not the function's own
-# output. A fixture using only 1h and 8h would already pass under the binary
-# this replaces (24*365 if hourly else 3*365 happens to equal the correct
+# output. A fixture using only 1h and 8h would also pass under a binary rule
+# (24*365 if hourly else 3*365 happens to equal the correct
 # answer at exactly those two points); 4h is the value that tells them apart. ──
 
 def test_funding_periods_per_year_matches_hand_computed_values_for_1h_4h_and_8h():
@@ -607,7 +556,7 @@ def test_funding_periods_per_year_is_none_when_the_interval_is_none():
 
 # ── fetch_binance()/fetch_hyperliquid(): parsing/shape only, against canned
 # responses shaped like the real ones (verified live, see screener.py's module
-# docstring) -- not live calls, so these run every time, not just at Step 5. ──
+# docstring) -- not live calls, so these run every time. ──
 
 class _FakeHTTPResponse:
     def __init__(self, payload):
@@ -716,7 +665,7 @@ def test_fetch_binance_marks_is_hourly_funding_true_when_fundinginfo_lists_the_s
     assert c['is_hourly_funding'] is True
     assert c['funding_sd'] == pytest.approx(
         screener._annualised_funding_sd([0.0001, 0.0003], 24 * 365))
-    # Fix round 2: funding_apr must also honour is_hourly_funding, the same way
+    # funding_apr must also honour is_hourly_funding, the same way
     # funding_sd's periods_per_year just above already does. Hand-computed:
     # lastFundingRate 0.0001 settling hourly annualises to 0.0001*24*365*100 = 87.6.
     assert c['funding_apr'] == pytest.approx(87.6)
@@ -724,9 +673,8 @@ def test_fetch_binance_marks_is_hourly_funding_true_when_fundinginfo_lists_the_s
 
 def test_funding_apr_annualisation_differs_eightfold_between_hourly_and_8h_funding(monkeypatch):
     """The same lastFundingRate, annualised two different ways depending only on
-    is_hourly_funding -- isolates fix round 2's fix (funding_apr now uses
-    periods_per_year, not a hardcoded 3*365) from funding_sd's pre-existing,
-    already-correct handling of the same flag. Both expected values are
+    is_hourly_funding -- isolates funding_apr's use of periods_per_year (rather than
+    a hardcoded 3*365) from funding_sd's handling of the same flag. Both expected values are
     hand-computed from the formula, not from calling any screener function."""
     last_funding_rate = 0.0001  # matches _binance_canned_responses()'s premiums fixture
 
@@ -750,19 +698,14 @@ def test_funding_apr_annualisation_differs_eightfold_between_hourly_and_8h_fundi
 
     assert eight_hour_candidate['funding_apr'] == pytest.approx(last_funding_rate * 3 * 365 * 100.0)
     assert hourly_candidate['funding_apr'] == pytest.approx(last_funding_rate * 24 * 365 * 100.0)
-    # Same input rate, exactly 8x apart purely from the interval flag -- this is
-    # the trap fix round 2 closes (round 1 would have shown 1x here, not 8x).
+    # Same input rate, exactly 8x apart purely from the interval flag -- a
+    # hardcoded 3*365 would show 1x here, not 8x.
     assert hourly_candidate['funding_apr'] == pytest.approx(eight_hour_candidate['funding_apr'] * 8)
 
 
-# ── Fix round 4: the real interval, not a binary. is_hourly_funding's
-# periods_per_year was still 24*365-if-hourly-else-3*365 (i.e. assumed 8h) even
-# though fundingInfo reports a real interval for every symbol -- live evidence
-# found 417 of 528 ordinary PERPETUAL contracts actually settle every 4h, not
-# 8h (see the module docstring's "Fix round 4" paragraph). The eightfold test
-# above only ever exercises 1h and 8h, both of which the old binary happened to
-# get right; every test below specifically exercises 4h, the value that
-# exposes it. ──────────────────────────────────────────────────────────────
+# ── The real funding interval, not an hourly/8h binary. The eightfold test above
+# only exercises 1h and 8h, which a binary rule also gets right; every test below
+# exercises 4h, the value that tells them apart. ─────────────────────────────
 
 def test_fetch_binance_funding_apr_at_4h_is_exactly_double_the_old_assumed_8h_value(monkeypatch):
     """This is the regression that motivated the fix, pinned directly: the same
@@ -928,9 +871,8 @@ def test_fetch_binance_limit_caps_which_symbols_get_the_expensive_per_symbol_cal
 
 def test_fetch_binance_percent_encodes_non_ascii_symbols_in_per_symbol_urls(monkeypatch):
     """A real, currently-live Binance perpetual carries this exact CJK symbol (seen
-    in round 0's live-run output). Interpolating it raw into a URL crashes
-    http.client's ASCII request-line encode with UnicodeEncodeError -- the first
-    full live run of this round's fetch_binance() hit exactly this. The
+    in live output). Interpolating it raw into a URL crashes
+    http.client's ASCII request-line encode with UnicodeEncodeError. The
     canned-response dict below is keyed by the PERCENT-ENCODED url, so a
     regression back to the raw symbol KeyErrors here instead of silently passing."""
     exotic_symbol = '币安人生USDT'
@@ -970,11 +912,10 @@ def test_fetch_binance_percent_encodes_non_ascii_symbols_in_per_symbol_urls(monk
 
 
 def test_fetch_binance_includes_tradifi_perpetual_contracts(monkeypatch):
-    """Fix round 3's own defect: fetch_binance() accepted only
-    contractType == 'PERPETUAL', silently excluding every Binance
+    """Accepting only contractType == 'PERPETUAL' would silently exclude every Binance
     TRADIFI_PERPETUAL listing (tokenised equities/commodities/indices, e.g.
     AAPLUSDT) -- every equity/commodity/index listing in the seeded universe is
-    one of these. Non-degenerate fixture, per this round's own rule: alongside
+    one of these. Non-degenerate fixture, alongside
     the TRADIFI_PERPETUAL symbol (AAPLUSDT, must now be admitted) it also carries
     an ordinary PERPETUAL symbol (BTCUSDT, must still be admitted) and a
     TRADIFI_PERPETUAL symbol that is NOT status='TRADING' (MSFTUSDT, must still
@@ -1073,10 +1014,10 @@ def test_fetch_hyperliquid_parses_a_minimal_canned_response_into_a_well_formed_c
     # Confirmed hourly settlement, official docs (see screener.py's module
     # docstring for the citation) -- a real measurement, not a placeholder.
     assert c['is_hourly_funding'] is True
-    # Fix round 4: the interval is_hourly_funding above is derived from (== 1),
+    # The interval is_hourly_funding above is derived from (== 1),
     # not stored independently -- see HYPERLIQUID_FUNDING_INTERVAL_HOURS.
     assert c['funding_interval_hours'] == 1
-    # Fix round 3: a cited, venue-wide fact (main dex lists only standard linear
+    # A cited, venue-wide fact (main dex lists only standard linear
     # crypto perpetuals), not a per-candidate guess -- see _hyperliquid_candidate().
     assert c['contract_type'] == 'PERPETUAL'
 
@@ -1168,7 +1109,7 @@ def test_write_draft_records_screener_run_with_filters_and_counts(clean):
 
 
 def test_write_draft_never_writes_a_listing_or_instrument_row(clean):
-    """The carried-forward finding from Task 3's review: registry_seed's
+    """registry_seed's
     storage_symbol collision hole is in the code that INSERTs/UPDATEs `listing`.
     write_draft has no such statement anywhere -- it only ever SELECTs from
     `listing` to find an id to attach a member to. This candidate's storage_symbol
@@ -1224,7 +1165,7 @@ def test_write_draft_leaves_no_partial_state_when_the_run_id_already_exists(clea
         assert cur.fetchone()[0] == 1
 
 
-# ── Fix round 1: write_draft() refuses outright, before touching the connection,
+# ── write_draft() refuses outright, before touching the connection,
 # while any candidate is unscreenable or while nothing was screened at all. ──
 
 def test_write_draft_raises_when_a_candidate_is_unscreenable(clean):
@@ -1270,17 +1211,17 @@ def test_write_draft_raises_when_zero_candidates_were_screened(clean):
         assert cur.fetchone()[0] == 0
 
 
-# ── Fix round 3: the general guard -- write_draft() refuses outright, before any
+# ── The general guard: write_draft() refuses outright, before any
 # write statement, while any active-universe listing (for SCREENED_VENUES) was
 # never evaluated at all. Same shape as the unscreenable guard above, but a
 # genuinely different condition: no candidate here is unscreenable, so the
-# pre-existing guard cannot be what fires. ────────────────────────────────
+# unscreenable guard cannot be what fires. ────────────────────────────────
 
 def test_write_draft_raises_when_an_active_universe_listing_is_unevaluated(clean):
     """'ZZZBTCUSDT' is seeded into an ACTIVE universe_version/universe_member
     (venue='binance', one of SCREENED_VENUES) but the run's own candidate list
     only ever contains 'ZZZOTHER' -- a passing, fully-measured candidate, so the
-    pre-existing unscreenable guard has nothing to fire on. Only the new
+    unscreenable guard has nothing to fire on. Only the unevaluated
     unevaluated guard can raise here."""
     btc = _instrument(clean, 'ZZZBTC')
     listing_id = _listing(clean, btc, 'ZZZBTCUSDT')
@@ -1305,7 +1246,7 @@ def test_write_draft_raises_when_an_active_universe_listing_is_unevaluated(clean
     with clean.cursor() as cur:
         cur.execute('SELECT count(*) FROM screener_run')
         assert cur.fetchone()[0] == 0
-        # Only the one pre-existing active version (this test's own fixture) --
+        # Only the one already-active version (this test's own fixture) --
         # no second, draft version was written by the failed call.
         cur.execute('SELECT count(*) FROM universe_version')
         assert cur.fetchone()[0] == 1

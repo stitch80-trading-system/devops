@@ -18,6 +18,10 @@
 Description=Trading Signal Engine (Kafka Streams)
 After=network-online.target docker.service
 Wants=network-online.target
+# The broker is loopback-only, so a failed restart loop must not spin forever:
+# after 5 starts within 300 s, systemd stops restarting the service.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -30,10 +34,6 @@ ExecStart=/opt/trading/trading-data-processing-core/bin/trading-data-processing-
 
 Restart=on-failure
 RestartSec=10s
-
-# The broker is loopback-only, so a failed restart loop must not spin forever.
-StartLimitIntervalSec=300
-StartLimitBurst=5
 
 # Hard ceiling as a backstop to -Xmx. Heap 768m + RocksDB (3 tasks) + metaspace
 # and thread stacks lands near 1.2 GB; 1.5G leaves margin without hiding a leak.

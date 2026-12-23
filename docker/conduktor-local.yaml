@@ -1,5 +1,9 @@
 name: conduktor-local
 
+# Historical. The server this file connects to was decommissioned in 2026 and the
+# tunnel script it mentions is not part of any repository. The file is kept as a
+# record of how the single-host production stack was inspected.
+
 # Local Conduktor Console pointed at the hz1 production Kafka.
 #
 # Requires the SSH tunnel to be up first — ./tunnel-start.sh, from the

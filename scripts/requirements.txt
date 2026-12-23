@@ -1,4 +1,6 @@
 psycopg2-binary>=2.9
 confluent-kafka>=2.3
 fastavro>=1.9
+# imported by backtest-analyzer/ema_wave, which the sweep and selection scripts load
+matplotlib>=3.5
 pytest>=8.0

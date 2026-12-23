@@ -51,7 +51,7 @@ def _json_safe(value):
 
     None, not a text-token sentinel ('Infinity' / '-Infinity' / 'NaN') --
     this module's own first fix at this function, corrected here
-    (task-11-brief.md CRITICAL). A string-typed profit_factor round-trips
+    because a string-typed profit_factor round-trips
     out of Postgres as the Python str 'Infinity', and
     ema_wave.selection._survives_guards' `math.isfinite(pf)` raises
     TypeError on a str -- it was written expecting a float or None, never a
@@ -64,7 +64,7 @@ def _json_safe(value):
     _sanitize -- this project's OTHER JSON-boundary sanitizer, applied to the
     same compute_stats output on its way into a report instead of a row --
     already maps non-finite floats to None, and its own docstring records why
-    that choice was made deliberately (task-5-6-findings-r1.md I2):
+    that choice was made deliberately:
     allow_nan=False would turn a legitimate no-losing-trades variant into a
     hard write failure "instead of the honest 'undefined profit factor' that
     null is." This function now matches that convention rather than
@@ -136,8 +136,7 @@ def open_run(conn, run_uid, registry_store, split_date, git_sha, universe_versio
 
 def close_run(conn, run_id) -> None:
     """
-    Stamps finished_at = now(). Not in the brief's own two-function interface
-    list, but a small, obviously-scoped addition: without it, a run that
+    Stamps finished_at = now(). Without it, a run that
     finished cleanly and one still in progress (or one that died) are
     indistinguishable from backtest_run alone. Commits immediately, matching
     open_run -- this is the other endpoint of the same run-identity record.
@@ -151,7 +150,7 @@ def distinct_export_keys(conn, run_id) -> set:
     """
     The set of (filter_mode, filter_threshold, entry_toggles) tuples actually
     present in backtest_result for `run_id` -- the DB's own ground truth for
-    which exports landed rows under this run (task-11-brief.md IMPORTANT).
+    which exports landed rows under this run.
 
     run_sweep.py's progress file (mark_done/load_progress) is a SECOND source
     of truth, decoupled from the DB: it only proves an export's commit was

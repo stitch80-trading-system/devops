@@ -179,7 +179,7 @@ services:
 
   # ── Conduktor PostgreSQL ──
   cdk-postgres:
-    image: postgres
+    image: postgres:18
     container_name: conduktor-postgres
     restart: unless-stopped
     environment:

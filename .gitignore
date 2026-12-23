@@ -43,6 +43,5 @@ prod/*.env
 
 # Runtime state written by scripts/backfill_universe.py — resumable job log, not source
 scripts/.backfill-progress.jsonl
-.superpowers/
 __pycache__/
 .pytest_cache/

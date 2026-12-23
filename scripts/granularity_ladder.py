@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Phase 7 Task 13 -- the granularity ladder, out-of-sample, at the PORTFOLIO level.
+Phase 7 -- the granularity ladder, out-of-sample, at the PORTFOLIO level.
 
-Every earlier Phase 7 number (task 11, task 12/12b) is a per-instrument mean or
+Every earlier Phase 7 number (the sweep and the selection) is a per-instrument mean or
 a pooled-across-series ratio -- never a simulation of one shared account. This
 script runs the actual thing: for each of L0-L5, it builds the per-symbol
 configuration map `instrument_best_config` implies, assembles one SeriesInput
@@ -12,8 +12,7 @@ random seeds plus the four deterministic orderings), slicing every run's trade
 list into train/test with windows.window_stats at the same split_date the
 sweep itself used (backtest_run.split_date, 2025-03-28).
 
-THE HARD PART (see the module docstring's own framing in the task brief this
-script was written against): a configuration is not just a variant. It is
+THE HARD PART: a configuration is not just a variant. It is
 (variant, stop_strategy, filter_mode, filter_threshold, entry_toggles). The
 last three pick WHICH of the 90 engine-replay export directories a series'
 signals come from; stop_strategy picks WHICH column inside that export's
@@ -189,8 +188,7 @@ def config_key_and_stop_column(cfg):
     """(export directory name, stop-price column) for a resolved five-field
     config -- replay_sweep.config_key is REUSED, never reimplemented, so this
     can never silently drift from the naming scheme the 90 real export
-    directories were actually written with (verified directly against disk in
-    task-13-report.md's self-review)."""
+    directories were actually written with (verified directly against disk)."""
     config_key = replay_sweep.config_key(cfg['filter_mode'], cfg['filter_threshold'], cfg['entry_toggles'])
     stop_column = STOP_COLUMN_BY_STRATEGY[cfg['stop_strategy']]
     return config_key, stop_column
@@ -285,7 +283,7 @@ def fetch_instrument_best_config(conn, run_id):
 
 def fetch_capital_eligible_symbols(conn, run_id):
     """The capital_eligible (symbol, interval) universe for this run --
-    task 13's own '33 series, Tier A venue at 1d'. DISTINCT because
+    the '33 series, Tier A venue at 1d'. DISTINCT because
     backtest_result carries one row per (symbol, interval, config, window),
     and capital_eligible is a provenance property of the series, constant
     across every one of those rows."""
@@ -448,7 +446,7 @@ def build_series_inputs_for_level(level, eligible_symbols, reg_info, rows_by_lev
     """
     Returns (series_inputs, provenance) for `level`. `eligible_symbols` is the
     ordered list of capital-eligible symbols (interval is always '1d' --
-    task 13's own restriction); `reg_info[symbol]` is
+    the ladder's own restriction); `reg_info[symbol]` is
     {'family', 'cluster_id', 'listing'} from the live registry.
 
     provenance[i] carries, per symbol: which level/scope actually supplied the
@@ -487,7 +485,7 @@ def build_series_inputs_for_level(level, eligible_symbols, reg_info, rows_by_lev
 
 def verify_provenance(level, provenance, series_inputs, eligible_symbols, reg_info, rows_by_level_scope):
     """
-    THE CHECK task 13 requires before any number from this script may be
+    THE CHECK required before any number from this script may be
     trusted. For every provenance row, this does TWO different things, and the
     distinction between them matters:
 
@@ -508,8 +506,8 @@ def verify_provenance(level, provenance, series_inputs, eligible_symbols, reg_in
     portfolio run for this level is reported. Also confirms full coverage: all
     33 eligible symbols present, exactly once, no extras. RuntimeError rather
     than a bare `assert` -- `python -O` strips assert statements, which would
-    silently turn this back into a guard that cannot fail, the exact state a
-    reviewer demonstrated this function used to be in before the load-half
+    silently turn this back into a guard that cannot fail, the exact state
+    this function was shown to be in before the load-half
     check existed (see the granularity-ladder report's §8 for the sabotage
     probe). Mirrors the same RuntimeError-over-assert convention in
     run_selection.py's `_assert_winner_matches_evidence`.
@@ -542,7 +540,7 @@ def verify_provenance(level, provenance, series_inputs, eligible_symbols, reg_in
     narrow, and tested on their own. What THIS function, as a whole, catches
     is any drift between what a SeriesInput actually holds and what the
     resolved config says it should hold -- the exact "loading every series
-    from one export" hazard the task brief calls out by name, whether the
+    from one export" hazard, whether the
     proximate cause is a wrong export, a wrong column, a stale cache entry, or
     a corrupted provenance record.
     """

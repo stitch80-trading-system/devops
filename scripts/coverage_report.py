@@ -589,9 +589,9 @@ def build_markdown(rows: List[SeriesRow], universe: Dict[str, UniverseRow], args
     lines.append("## Verification")
     lines.append("")
     lines.append(
-        "Sanity-checked against figures computed independently while scoping this task. "
+        "Sanity-checked against figures computed independently while scoping this report. "
         "Where this run disagrees, that is reported plainly rather than adjusted to match "
-        "(per the task's own instruction: differences are expected to be *reported*, not smoothed over)."
+        "(differences are *reported*, not smoothed over)."
     )
     lines.append("")
     checks = [
@@ -687,7 +687,7 @@ def build_markdown(rows: List[SeriesRow], universe: Dict[str, UniverseRow], args
                                                      if universe.get(r.symbol) and universe[r.symbol].contract_type in ("TRADIFI_PERPETUAL", "HIP3_PERP")))
             + ". The remaining gap to 138/298 is most likely 1-2 additional days of bar accumulation between "
             "when that working figure was drafted and when this extract ran (today, "
-            f"{args.date}) - reported here rather than adjusted to match, per the task's own instruction."
+            f"{args.date}) - reported here rather than adjusted to match."
         )
         lines.append("")
 

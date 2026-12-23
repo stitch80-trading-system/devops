@@ -1,5 +1,8 @@
 # Production Deployment
 
+> [!NOTE]
+> Historical. The server this runbook describes was decommissioned in 2026 and the deploy workflow was removed. The document is kept as a record of how the single-host production stack was built and operated.
+
 Target: a single Hetzner box — currently `hz1`, 8 vCPU / 15 GiB / 150 GB, Ubuntu 26.04.
 Signal-only — no live execution, no historical replay, no backtesting.
 
@@ -13,7 +16,7 @@ share volumes or container names.
 |---|---|---|
 | Kafka | 3 brokers, RF=3 for internal topics | 1 broker, RF=1 everywhere |
 | Conduktor + Cortex + its Postgres | yes (~4.1 GB) | no — tunnel a local Conduktor instead |
-| JVM heaps | unset (25% of host RAM each) | explicit `-Xmx` on all nine JVMs |
+| JVM heaps | unset (25% of host RAM each) | explicit `-Xmx` on all seven JVMs |
 | Container memory limits | none | `deploy.resources.limits` on every service |
 | Ports | published on all interfaces | bound to `127.0.0.1` only |
 | Backtest branch | on | off (`KAFKA_BACKTEST_BRANCH_ENABLED=false`) |
@@ -45,7 +48,8 @@ read `KAFKA_REPLICATION_FACTOR` from the environment — that must be `1` as wel
 One-time, as root. Idempotent enough to re-run.
 
 ```bash
-# Non-root deploy user — CI uses this, and it needs docker, not sudo
+# Non-root deploy user — the deploy workflow (since removed, see git history) used this;
+# it needs docker, not sudo
 adduser --disabled-password --gecos "" deploy
 install -d -m 700 -o deploy -g deploy /home/deploy/.ssh
 cp /root/.ssh/authorized_keys /home/deploy/.ssh/authorized_keys

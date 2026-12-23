@@ -10,7 +10,7 @@ def connect(dsn: str | None = None):
     because a half-seeded universe version is worse than none -- the publisher
     would read it and the engine would act on it.
 
-    No default DSN, ever. The real password is a 20-character secret in the
+    No default DSN, ever. The real password lives in the
     git-ignored devops/docker/.env (TIMESCALEDB_PASSWORD); a hardcoded fallback
     here would be a second place for it to leak from. Build REGISTRY_DSN yourself:
       export REGISTRY_DSN="postgresql://trading:$(grep -E '^TIMESCALEDB_PASSWORD=' docker/.env | cut -d= -f2-)@localhost:5432/trading_data"

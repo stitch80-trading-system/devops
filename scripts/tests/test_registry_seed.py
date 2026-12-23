@@ -311,7 +311,7 @@ def test_seed_raises_when_a_member_references_an_unlisted_storage_symbol(scratch
 
 def test_seed_raises_on_a_storage_symbol_collision_between_two_listings(scratch_db):
     """
-    The latent corruption path from review round 1: a Yahoo proxy whose bare
+    The latent corruption path covered here: a Yahoo proxy whose bare
     hl_coin happens to equal an existing venue listing's storage_symbol. Left
     unguarded, ON CONFLICT (storage_symbol) DO UPDATE would silently overwrite the
     venue listing's real venue/fee_bps/funding_apr/funding_sd with the proxy row's

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-Backfill driver for Phase 5 tasks 5.4/5.5 - drives the Binance and Hyperliquid
+Backfill driver for tasks 5.4/5.5 of docs/plans/2026-09-02-universe-scale-up-plan.md
+- drives the Binance and Hyperliquid
 historical-data-loader HTTP APIs to backfill the 94-listing universe
 (docs/data/universe-2026-09-02-resolved.csv), one job at a time.
 
-Key behaviours (see docs/plans for the full Phase 5 spec):
+Key behaviours (see that plan for the full Phase 5 spec):
   - Strictly serial: one job in flight at a time, across BOTH loaders combined.
     Job submission itself is not rate-limited by either loader, so N concurrent
     jobs multiply the venue-facing request rate by N - see the NEVER-BATCH note

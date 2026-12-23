@@ -9,8 +9,7 @@ go wrong" get their own tests here:
     fall back through progressively coarser levels, never skip one, and never
     fall through L1 (the guaranteed backstop) to L0 (which is not a fallback
     target -- it is a separate, fixed, never-selected baseline).
-  - the provenance check (verify_provenance): the exact failure mode the task
-    brief calls out by name -- "loading every series from one export" -- must
+  - the provenance check (verify_provenance): the exact failure mode -- "loading every series from one export" -- must
     be caught loudly, not silently produce a plausible-looking wrong number.
     test_verify_provenance_catches_wrong_export and
     test_verify_provenance_catches_wrong_stop_column below monkeypatch
@@ -206,7 +205,7 @@ def test_percentile_unsorted_input_is_sorted_first():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# verify_provenance -- the check task 13 requires before trusting any number.
+# verify_provenance -- the check required before trusting any number.
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def _reg_info():
@@ -280,7 +279,7 @@ def test_verify_provenance_passes_on_well_formed_input(monkeypatch):
 
 
 def test_verify_provenance_catches_wrong_export(monkeypatch):
-    """THE bug the task brief calls out by name, injected at the only place it
+    """THE bug this check exists for, injected at the only place it
     can actually happen: get_signals itself -- not a hand-edited provenance
     dict. (The production builder can never produce that corruption: it
     computes config_key/stop_column once and passes the SAME local variables
@@ -290,7 +289,7 @@ def test_verify_provenance_catches_wrong_export(monkeypatch):
     why re-deriving config_key/stop_column from the same inputs the record was
     built from is asserting X == X.) Monkeypatches get_signals to ALWAYS
     return AAAUSDT's own signals, regardless of which (config_key, symbol) it
-    is actually asked for -- exactly the reviewer's sabotage: 'every series
+    is actually asked for -- exactly the sabotage case: 'every series
     loaded from one export'. AAAUSDT's own resolved export happens to be the
     one being returned everywhere, so AAAUSDT's SeriesInput is accidentally
     correct; BBBUSDT's is not -- its own resolved export ('NONE-x__RV') is
