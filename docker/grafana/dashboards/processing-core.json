@@ -72,12 +72,12 @@
       },
       "targets": [
         {
-          "expr": "rate(processing_candles_total{job=\"trading-data-processing-core\",type=\"processed\"}[$__rate_interval])",
+          "expr": "sum(rate(processing_candles_total{job=\"trading-data-processing-core\",type=\"processed\"}[$__rate_interval]))",
           "legendFormat": "Processed / s"
         },
         {
-          "expr": "rate(processing_candles_total{job=\"trading-data-processing-core\",type=\"skipped\"}[$__rate_interval])",
-          "legendFormat": "Skipped / s"
+          "expr": "sum by (reason) (rate(processing_candles_total{job=\"trading-data-processing-core\",type=\"skipped\"}[$__rate_interval]))",
+          "legendFormat": "Skipped ({{reason}}) / s"
         }
       ],
       "title": "Candles Processed / Skipped Rate",
@@ -199,7 +199,7 @@
       },
       "gridPos": {
         "h": 5,
-        "w": 12,
+        "w": 24,
         "x": 0,
         "y": 18
       },
@@ -221,60 +221,6 @@
         }
       ],
       "title": "Total Signals",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "description": "A non-zero value means signals bypassed the higher-timeframe veto because the higher-timeframe state was missing — usually a co-partitioning problem.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "unit": "short",
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "red",
-                "value": 1
-              }
-            ]
-          }
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 5,
-        "w": 12,
-        "x": 12,
-        "y": 18
-      },
-      "id": 5,
-      "options": {
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "orientation": "auto",
-        "textMode": "auto",
-        "colorMode": "background"
-      },
-      "targets": [
-        {
-          "expr": "increase(processing_htf_veto_missing_state_total{job=\"trading-data-processing-core\"}[1h])",
-          "legendFormat": "HTF veto missing state"
-        }
-      ],
-      "title": "HTF Veto Missing State (last 1h)",
       "type": "stat"
     },
     {
