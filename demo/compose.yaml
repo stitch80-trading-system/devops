@@ -1,0 +1,55 @@
+name: trading-demo
+
+# Self-contained demo: the chart viewer and research UI over a small sample of
+# pre-computed data. No Kafka and no signal engine. See README.md.
+#
+#   docker compose -f demo/compose.yaml up --build      (from the devops directory)
+
+services:
+
+  db:
+    image: timescale/timescaledb:2.32.3-pg16
+    environment:
+      # Demo-only credentials. Not secrets: the database holds sample data and
+      # publishes no port.
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: trading_demo
+      TIMESCALEDB_TELEMETRY: "off"
+    volumes:
+      # Replaces the image's own init scripts; 001-schema.sql creates the extension.
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+      - ../docker/init-scripts:/migrations:ro
+      - ./data:/data:ro
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      # demo_seed_complete is the last thing the seed script creates. Over TCP,
+      # because while the init scripts run the server listens on the Unix socket only.
+      test: ["CMD-SHELL", "psql -h 127.0.0.1 -U demo -d trading_demo -qtAc 'select 1 from demo_seed_complete'"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+
+  frontend:
+    build:
+      context: ../../trading-frontend
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: postgresql://demo:demo@db:5432/trading_demo
+    ports:
+      - "127.0.0.1:3100:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      # Same liveness check as the frontend service in docker/full-stack.yaml.
+      test:
+        - CMD-SHELL
+        - |-
+          node -e 'require("http").get("http://localhost:3000/", r => process.exit(r.statusCode < 500 ? 0 : 1)).on("error", () => process.exit(1))'
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  db-data:

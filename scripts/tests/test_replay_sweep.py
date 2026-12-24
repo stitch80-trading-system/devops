@@ -6,7 +6,7 @@ predicate that decides whether a replay or an export may be believed -- are
 tested here. The replays themselves are I/O and are exercised by running the
 thing.
 
-The second half of this file exists because of two Critical review findings, and
+The second half of this file exists because of two critical defects, and
 the tests there are the ones that matter most: a driver that runs 90 sequential
 replays and DELETES each output topic after exporting it has exactly one chance
 to notice that a replay came up short. Every "must raise" test below stands in
@@ -64,9 +64,9 @@ def test_ninety_config_keys_total():
 # generated start script (build/install/.../bin/trading-data-processing-core)
 # splices $JAVA_OPTS into the java invocation as individual -D arguments. So
 # these four toggles and the regime-filter mode/threshold travel as -D
-# properties inside JAVA_OPTS instead of as plain env vars. The brief's own
+# properties inside JAVA_OPTS instead of as plain env vars. An earlier
 # draft assumed env vars for these (APP_EMA_WAVE_ENTRY_REVERSAL_CANDLE etc.);
-# per the Step 3 resolution, these tests check JAVA_OPTS instead, keeping the
+# these tests check JAVA_OPTS instead, keeping the
 # same intent -- each toggle set individually, ADX threshold reaching the
 # engine, forward-signals always false, output isolated to the throwaway topic.
 
@@ -274,7 +274,7 @@ def test_cleanup_topics_deletes_the_consumer_group(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# IMPORTANT (fix round 2): cleanup_topics must not gate topic deletion behind
+# IMPORTANT: cleanup_topics must not gate topic deletion behind
 # the group delete, and one failure must not skip every other deletion.
 # ---------------------------------------------------------------------------
 

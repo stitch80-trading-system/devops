@@ -1,6 +1,6 @@
 """
 publish_best_config.py: publishes instrument_best_config's L5 selections to
-universe_member.strategy_overrides (Phase 7 Task 14).
+universe_member.strategy_overrides (Phase 7).
 
 Two testing styles, matching this directory's own split (see
 test_run_selection.py's module docstring for the same reasoning applied

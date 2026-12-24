@@ -5,7 +5,7 @@ infrastructure -- unit-test every pure/file-based helper directly, and
 monkeypatch the infrastructure boundaries (here: the registry connection and
 results_db) for the functions that touch them, rather than standing up a real
 Postgres/registry for a CLI-glue test. The real registry/DB path is exercised
-by the actual sweep run (see task-11-report.md's timing section) and by
+by the actual sweep run and by
 results_db's own tests (test_results_db.py) and registry's own tests
 (backtest-analyzer/tests/test_registry.py).
 """
@@ -111,7 +111,7 @@ def test_split_signals_by_series_sanitizes_the_filename_but_keeps_the_real_key(t
 
 def test_split_signals_by_series_output_loads_through_the_real_load_signals(tmp_path):
     """
-    Integration check for override #6 (the export CSV carries symbol,interval
+    Integration check (the export CSV carries symbol,interval
     as its first two columns): analyze.load_signals reads by column name via
     csv.DictReader, so a per-series file that still carries those two extra
     leading columns must load exactly as if they weren't there.
@@ -162,7 +162,7 @@ def test_mark_done_then_load_progress_round_trips(tmp_path):
     assert run_sweep.load_progress(path) == {'ADX-15p0__E', 'NONE-x__EMR'}
 
 
-# ── split-date parsing (override #4) ─────────────────────────────────────
+# ── split-date parsing ───────────────────────────────────────────────────
 
 def test_parse_split_date_returns_a_real_datetime_not_a_string():
     result = run_sweep.parse_split_date('2025-03-28')
@@ -194,7 +194,7 @@ def test_build_git_sha_names_both_repos():
     assert ' devops=' in combined
 
 
-# ── is_dirty (override m-3: dirtiness must be visible in git_sha) ─────────
+# ── is_dirty (dirtiness must be visible in git_sha) ─────────
 
 def test_is_dirty_false_for_a_non_git_directory(tmp_path):
     assert run_sweep.is_dirty(tmp_path) is False

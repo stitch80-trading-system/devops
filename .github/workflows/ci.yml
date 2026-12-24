@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  validate:
+    name: Validate compose + scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      # The files use ${VAR:?} guards, so `config` fails closed without values. The
+      # committed *.example templates hold placeholders only and are enough to prove
+      # that each file interpolates and parses.
+      - name: docker compose config
+        run: |
+          set -euo pipefail
+          docker compose --env-file docker/.env.example -f docker/full-stack.yaml --profile frontend config -q
+          docker compose --env-file docker/.env.prod.example -f docker/prod.yaml config -q
+          docker compose -f docker/conduktor-local.yaml config -q
+          docker compose -f demo/compose.yaml config -q
+
+      - name: Assert prod invariants
+        run: |
+          set -euo pipefail
+          fail=0
+          # Every published port must be loopback-bound — nothing internet-facing.
+          if grep -nE '^\s*-\s*"[0-9]+:[0-9]+"' docker/prod.yaml; then
+            echo "::error::found a port published on all interfaces in prod.yaml"; fail=1
+          fi
+          # The single-broker settings that stop Kafka Streams if they regress.
+          for k in KAFKA_CFG_TRANSACTION_STATE_LOG_REPLICATION_FACTOR \
+                   KAFKA_CFG_OFFSETS_TOPIC_REPLICATION_FACTOR \
+                   KAFKA_CFG_TRANSACTION_STATE_LOG_MIN_ISR; do
+            grep -q "$k: \"1\"" docker/prod.yaml || { echo "::error::$k is not 1"; fail=1; }
+          done
+          exit $fail
+
+      - name: Shellcheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck docker/connect/register-sink.sh docker/connect/register-sink-prod.sh demo/initdb/00-load.sh
+
+  test:
+    name: Python tests
+    # This job checks out four sibling repositories, and its token can read them only
+    # when they are public. While this repository is private the job is skipped, so
+    # it shows as not run and not as passed.
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      # A throwaway database that lives for this job only. The credentials are not
+      # secrets; they exist nowhere else.
+      db:
+        image: timescale/timescaledb:2.32.3-pg16
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci_throwaway
+          POSTGRES_DB: ci
+        ports:
+          - 5432:5432
+        # -h 127.0.0.1: during initialisation the image runs a temporary server that
+        # listens on the Unix socket only.
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U ci -d ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      # The scripts and their tests read code and data from sibling repositories by
+      # relative path, so the repositories are checked out side by side.
+      - uses: actions/checkout@v7
+        with:
+          path: devops
+      - uses: actions/checkout@v7
+        with:
+          repository: stitch80-trading-system/backtest-analyzer
+          path: backtest-analyzer
+      - uses: actions/checkout@v7
+        with:
+          repository: stitch80-trading-system/docs
+          path: docs
+      - uses: actions/checkout@v7
+        with:
+          repository: stitch80-trading-system/data-downloader
+          path: data-downloader
+      - uses: actions/checkout@v7
+        with:
+          repository: stitch80-trading-system/trading-data-processing-core
+          path: trading-data-processing-core
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: devops/scripts/requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r devops/scripts/requirements.txt
+
+      # Not run here: test_registry_publish.py also needs a Kafka broker and Schema
+      # Registry. To run it, start docker/full-stack.yaml first.
+      - name: pytest
+        working-directory: devops
+        env:
+          REGISTRY_ADMIN_DSN: postgresql://ci:ci_throwaway@localhost:5432/ci
+        run: python -m pytest scripts/tests --ignore=scripts/tests/test_registry_publish.py -q -rs

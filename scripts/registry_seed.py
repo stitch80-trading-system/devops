@@ -271,7 +271,7 @@ def load_seed_rows(resolved_csv: Path, coverage_csv: Path, instruments_py: Path)
 
 def _check_no_storage_symbol_collisions(listings: list) -> None:
     """
-    Guards against the latent corruption path a prior review caught: a Yahoo proxy
+    Guards against the latent corruption path: a Yahoo proxy
     symbol whose bare hl_coin happens to equal an existing venue listing's
     storage_symbol (load_seed_rows()'s `elif hl_coin in storage_symbol_to_underlying`
     branch resolves the right underlying but still appends a listing with that same

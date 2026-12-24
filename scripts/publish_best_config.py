@@ -1,13 +1,13 @@
 """
-Publishes Phase 7's instrument_best_config L5 selections (Task 12b/13) to
+Publishes Phase 7's instrument_best_config L5 selections to
 universe_member.strategy_overrides, one row per capital-eligible symbol that
 earned its own per-instrument config. Stdlib + psycopg2 only, mirroring
 registry_publish.py's --dry-run (default) / --write convention.
 
 READ THIS FIRST -- what this script is actually for
 -----------------------------------------------------
-task-14-brief.md was written expecting per-instrument configuration to be an
-upgrade worth shipping. Task 13's portfolio ladder, out of sample across 40
+This script was written expecting per-instrument configuration to be an
+upgrade worth shipping. The Phase 7 portfolio ladder, out of sample across 40
 seeded admission orderings, found otherwise: L5's p25 test PF (1.034) is a
 statistical dead heat with L0's (1.066) -- the config already shipping -- and
 neither clears the PF >= 1.5 gate. See docs/reports/2026-09-10-phase7-

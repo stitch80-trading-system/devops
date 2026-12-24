@@ -86,7 +86,7 @@ def data_source_for_venue(venue: str) -> str:
     """
     Re-exports registry.data_source_for_venue -- see its docstring for the
     rule ('proxy' for yahoo, 'venue' otherwise) and for why it lives there
-    now (task-11-brief.md m-2). Kept as a name in THIS module, rather than
+    now. Kept as a name in THIS module, rather than
     every call site importing registry directly, only because
     load_series_registry below already calls it as a bare name and
     test_run_sweep.py already pins that contract; the classification itself
@@ -266,8 +266,7 @@ def mark_done(path: Path, config_key: str) -> None:
 def parse_split_date(value: str) -> datetime:
     """
     YYYY-MM-DD -> a naive datetime at midnight -- the same shape
-    analyze.parse_time produces for every real trade/signal/candle timestamp
-    (task 11's override #4). windows.split_trades compares `t['time'] >=
+    analyze.parse_time produces for every real trade/signal/candle timestamp. windows.split_trades compares `t['time'] >=
     split_date` directly; handing it a string instead of a datetime raises
     TypeError deep inside window_stats, not here, so this parse happens once,
     at the CLI boundary, before split_date reaches anything else.
@@ -293,8 +292,8 @@ def is_dirty(repo_dir: Path) -> bool:
     non-empty. Tracked, staged, AND untracked changes all count: any of them
     means the code that actually ran is not exactly what git_sha(repo_dir)
     names. False, never a guess, if the check itself can't run (not a git
-    repo, git not on PATH, etc.) -- mirrors git_sha's own best-effort stance
-    (task-11-brief.md m-3): provenance is best-effort, never worth failing
+    repo, git not on PATH, etc.) -- mirrors git_sha's own best-effort stance:
+    provenance is best-effort, never worth failing
     the whole run over.
     """
     try:
@@ -313,9 +312,9 @@ def build_git_sha() -> str:
     other's version to guesswork.
 
     Each sha carries a '-dirty' suffix when that repo has uncommitted changes
-    (is_dirty) -- task-11-brief.md m-3: before this, a run against
-    uncommitted code recorded a git_sha indistinguishable from a run against
-    the commit it names, so backtest_run had no way to flag it. git_sha()
+    (is_dirty) -- without it, a run against
+    uncommitted code records a git_sha indistinguishable from a run against
+    the commit it names, so backtest_run has no way to flag it. git_sha()
     itself is left alone (still a plain short hex sha -- its own tests, and
     any other caller, depend on that shape); dirtiness is folded in only
     here, at the one call site that builds the free-text provenance column.
@@ -358,7 +357,7 @@ def check_run_complete(expected_keys, actual_keys) -> None:
     discover_exports found on disk). A no-op when they match -- the caller
     then proceeds to close_run.
 
-    task-11-brief.md IMPORTANT: close_run used to fire whenever main()'s loop
+    close_run used to fire whenever main()'s loop
     exited without --only, regardless of how many exports were actually
     discovered or how many rows actually landed. The progress file
     (mark_done/load_progress) is a SECOND source of truth, decoupled from the

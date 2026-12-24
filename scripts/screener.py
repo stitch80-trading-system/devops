@@ -1,6 +1,6 @@
 """
 Monthly screener job: fetches USDT-M Binance and Hyperliquid (main dex) candidates,
-applies the eight thresholds seeded into `screener_run.filters` by Task 3
+applies the eight thresholds seeded into `screener_run.filters` by registry_seed
 (SCREENER_FILTERS, reused from registry_seed rather than re-typed here), and can
 write a new `draft` universe_version from whichever passing candidates already
 have a `listing` row.
@@ -28,12 +28,11 @@ and all screen() ever reads):
                                        anomalously short for a standard perpetual
     funding_interval_hours float|None  the real settlement interval, in hours,
                                        that is_hourly_funding above is derived
-                                       from (fix round 4); None only when
-                                       genuinely unavailable -- never a guessed
-                                       default
+                                       from; None only when genuinely
+                                       unavailable -- never a guessed default
     contract_type      str          Binance's raw exchangeInfo contractType
-                                       ('PERPETUAL' | 'TRADIFI_PERPETUAL', fix
-                                       round 3) or the constant 'PERPETUAL' for
+                                       ('PERPETUAL' | 'TRADIFI_PERPETUAL')
+                                       or the constant 'PERPETUAL' for
                                        every Hyperliquid main-dex candidate (see
                                        fetch_hyperliquid()). Never read by
                                        screen() -- carried through so a reader of
@@ -45,128 +44,66 @@ None on any field other than symbol/venue/vol_usd_24h/contract_type means "not
 measured for this candidate" -- see "Unscreenable", below. It is never a
 guessed number.
 
-Endpoint scope (fix round 1, verified live 2026-09-08): fetch_binance() now makes
-three bulk calls (exchangeInfo, ticker/24hr, premiumIndex), a fourth bulk call
-(fundingInfo, the per-symbol funding-interval override list), and three PER-SYMBOL
-calls for every surviving USDT-M perpetual candidate -- openInterest, a funding-rate
-history, and a BINANCE_KLINES_LIMIT-day klines window (see BINANCE_SLEEP_S,
-CORRELATION_WINDOW_DAYS and EFFICIENCY_RATIO_WINDOW_DAYS below for the rate-limit
-and window-size reasoning -- one klines call is fetched per symbol and sliced two
-different ways, not fetched twice).
-fetch_hyperliquid() is still exactly the one call from the original task brief,
-metaAndAssetCtxs, main dex only (its documented payload carries no `dex` parameter,
-so HIP-3 sub-dexes such as `xyz:*` are not enumerated here).
+Endpoint scope (verified live 2026-09-08): fetch_binance() makes three bulk calls
+(exchangeInfo, ticker/24hr, premiumIndex), a fourth bulk call (fundingInfo, the
+per-symbol funding-interval override list), and three PER-SYMBOL calls for every
+surviving USDT-M perpetual candidate -- openInterest, a funding-rate history, and a
+BINANCE_KLINES_LIMIT-day klines window (see BINANCE_SLEEP_S, CORRELATION_WINDOW_DAYS
+and EFFICIENCY_RATIO_WINDOW_DAYS below for the rate-limit and window-size reasoning
+-- one klines call is fetched per symbol and sliced two different ways, not fetched
+twice). The per-symbol calls are needed because the bulk calls alone carry no open
+interest, funding-rate history or multi-day price history, and placeholders for
+those would silently disable the filters that read them.
+fetch_hyperliquid() is one call, metaAndAssetCtxs, main dex only (its documented
+payload carries no `dex` parameter, so HIP-3 sub-dexes such as `xyz:*` are not
+enumerated here). It offers no per-symbol listing date, funding history or reliable
+multi-day price series (candleSnapshot's windowing is documented as "not
+characterizable" by the Phase 5 handoff: deterministic, but with no coherent rule,
+and the window size is load-bearing rather than a performance knob), so those
+candidate fields are None. The rule is "measure, or refuse": never a fabricated
+number.
 
-Round 0 (commit 6ae22b7) scoped fetch_binance() to three bulk calls only, per that
-round's dispatch. That scope carried no open interest, funding-rate history,
-multi-day price history, or per-symbol funding-interval flag, so oi_usd, funding_sd,
-ann_vol_pct, efficiency_ratio and is_hourly_funding were built from placeholders
-that silently disabled five of the eight filters -- see task-5-report.md's "Fix
-round 1" section for the full accounting of what was broken and why. This round
-fetches the real thing instead, wherever a venue call for it exists. Where none
-does -- Hyperliquid has no per-symbol listing-date, funding-history, or reliable
-multi-day price-series endpoint in this round's scope (candleSnapshot's windowing
-is documented as "not characterizable" by the Phase 5 handoff: deterministic, but
-with no coherent rule, and the window size is load-bearing rather than a
-performance knob) -- the candidate's field is None. Never a fabricated number
-either way: this is the rule for this round, "measure, or refuse."
+Two measurement windows: ann_vol_pct uses CORRELATION_WINDOW_DAYS (136 days), but
+efficiency_ratio has its own, shorter EFFICIENCY_RATIO_WINDOW_DAYS. Kaufman's
+Efficiency Ratio is a SHORT-horizon trend measure that decays roughly as 1/sqrt(N)
+over any round-tripping path, so a 136-day window drives it toward zero for almost
+anything that has not trended monotonically for four and a half months. Measured
+live 2026-09-08: BTCUSDT had efficiency_ratio = 0.0119 over 136 days against the
+0.20 threshold, versus 0.29-0.40 over 20/30/50 days, and with the long window
+min_efficiency_ratio alone failed BTCUSDT and 483 of 528 Binance candidates
+(91.6%). See the constant's own comment for why 30, and for the admission that the
+original research's efficiency-ratio window (if it used one at all) is not recorded
+anywhere in this project. The number was chosen for stated statistical reasons
+rather than tuned to reproduce any particular pass count.
 
-Fix round 2 (verified live 2026-09-08): round 1 reused CORRELATION_WINDOW_DAYS (136
-days) as the window for BOTH ann_vol_pct and efficiency_ratio, on a mistaken
-justification that reusing correlation clustering's window kept the screener
-"asking the same question" as that research. It does not -- correlation gets MORE
-stable over a longer lookback, but Kaufman's Efficiency Ratio is a SHORT-horizon
-trend measure that decays roughly as 1/sqrt(N) over any round-tripping path, so a
-136-day window drove it toward zero for almost anything that wasn't monotonically
-trending for four and a half months. Live evidence: BTCUSDT measured
-efficiency_ratio = 0.0119 over 136 days against the 0.20 threshold, versus
-0.29-0.40 over 20/30/50 days -- and min_efficiency_ratio was the sole reason
-BTCUSDT, and 483 of 528 Binance candidates overall (91.6%), failed the full sweep.
-Fixed by giving efficiency_ratio its own EFFICIENCY_RATIO_WINDOW_DAYS constant --
-see that constant's own comment for why 30, and for the honest admission that the
-original research's efficiency-ratio window (if it used one at all) is not
-recorded anywhere in this project, unlike CORRELATION_WINDOW_DAYS. See
-task-5-report.md's "Fix round 2" section for the full accounting, including why
-the number was chosen for stated statistical reasons rather than tuned to
-reproduce any particular pass count.
+Contract types: both 'PERPETUAL' and 'TRADIFI_PERPETUAL' (the tokenised equity,
+commodity and index perpetuals: AAPLUSDT, TSLAUSDT, SPYUSDT, XAUUSDT and others)
+are accepted, with status == 'TRADING' still required. Accepting only 'PERPETUAL'
+would exclude every equity, commodity and index listing in the seeded universe, and
+no filter report would show it, because an excluded candidate never reaches
+screen() at all. The raw contractType is carried onto the candidate as
+contract_type so a reader of the output can tell the two apart. Checked live: the
+bulk and per-symbol endpoints return the same shape for both types, including for a
+same-day-onboarded symbol, and the len(closes) < 2 / len(rates) < 2 None-guards
+handle short histories. TRADIFI klines do not gap or flatten on non-trading days:
+weekend volume is consistently thinner (mean weekday vs. weekend quote-volume
+ratio: XAUUSDT 8.9x, TSLAUSDT 9.3x, AAPLUSDT 7.4x) but never zero, so their
+ann_vol_pct and efficiency_ratio are real measured values.
 
-Fix round 3 (verified live 2026-09-08): fetch_binance()'s exchangeInfo filter
-accepted only contractType == 'PERPETUAL', silently excluding every Binance
-TRADIFI_PERPETUAL listing -- the tokenised equity/commodity/index perpetuals
-(AAPLUSDT, TSLAUSDT, SPYUSDT, XAUUSDT, and 186 more TRADING+USDT contracts live
-on the venue today, verified live). Every equity, commodity and index listing in
-the seeded universe is one of these; the exclusion was total, not partial, and
-invisible to every filter report because an excluded candidate never reaches
-screen() at all -- it is not rejected, not unscreenable, simply never looked at.
-Fixed by accepting both contractType values (BINANCE_ACCEPTED_CONTRACT_TYPES
-below, status == 'TRADING' still required); the raw contractType is now also
-carried onto the candidate as contract_type so a reader of the output can tell
-the two apart.
-
-Checked live rather than assumed, per this round's own dispatch: the bulk
-(ticker/24hr, premiumIndex, fundingInfo) and per-symbol (openInterest,
-fundingRate, klines) endpoints all return the same shape for TRADIFI_PERPETUAL
-symbols as for ordinary PERPETUAL ones, including for a same-day-onboarded
-symbol (HK0992USDT: 1 kline, 21 funding records at check time, no error) -- the
-existing len(closes) < 2 / len(rates) < 2 None-guards already handle that
-short-history case correctly with no change needed. TRADIFI klines do NOT gap or
-flatten on non-trading days: a 30-day inspection of XAUUSDT/TSLAUSDT/AAPLUSDT
-daily bars found real, non-flat OHLC movement on every single calendar day
-including weekends -- weekend volume is real but consistently thinner (mean
-weekday vs. mean weekend quote-volume ratio: XAUUSDT 8.9x, TSLAUSDT 9.3x,
-AAPLUSDT 7.4x), never zero, never frozen. This is the same "continuous, merely
-thin" shape the Phase 5 handoff already documented for Hyperliquid's HIP-3
-tokenised assets, not a frozen real-world cash-market close. So ann_vol_pct/
-efficiency_ratio computed from TRADIFI klines are left here as real, measured
-values, not forced to None -- live evidence gave no reason to trust them less
-than any other candidate's.
-
-Found, not fixed -- out of this round's dispatched scope, flagged here the same
-way round 1 flagged funding_apr's hourly gap before round 2 fixed it:
-is_hourly_funding's periods_per_year (see _binance_candidate()) is a binary --
-24*365 if hourly, else 3*365 (i.e. assumed 8h) -- that no longer matches live
-reality for most candidates. fundingInfo today lists an explicit interval for
-EVERY TRADING+USDT contract on the venue (0 absences observed, TRADIFI and
-ordinary alike -- the "absent means default 8h" branch is live-dormant today,
-not dead: still the documented fallback, so it stays). Of those real intervals:
-24 of 190 TRADIFI_PERPETUAL contracts AND 417 of 528 ordinary PERPETUAL
-contracts settle every 4 hours, not 1 or 8 -- collapsed into the "not hourly"
-branch, this understates their annualised funding_apr/funding_sd by 2x. This
-predates and is independent of the TRADIFI fix above -- it already affected the
-majority of plain crypto candidates before this round touched anything -- so it
-is reported here rather than fixed as a drive-by.
-
-Fix round 4 (verified live 2026-09-08): is_hourly_funding's periods_per_year --
-flagged, not fixed, at the end of round 3 above -- was a binary (24*365 if
-hourly else 3*365, i.e. assumed 8h) even though fundingInfo lists a real,
-explicit interval for every TRADING+USDT symbol on the venue today (0 absences
-observed, TRADIFI and ordinary alike -- reconfirmed this round). Of 528 live
-ordinary PERPETUAL contracts, 417 settle every 4 hours, not 8; of 190
-TRADIFI_PERPETUAL contracts, 24 do. Collapsed into the "not hourly" branch,
-every one of those 441 candidates had funding_apr and funding_sd understated by
-exactly 2x -- e.g. AEROUSDT's live lastFundingRate (0.00005) annualised to
-5.475% under the old assumed-8h path versus the correct 10.95% at its real 4h
-interval, misjudging it against max_abs_funding_apr and max_funding_sd
-(thresholds 12 and 35 -- see registry_seed.SCREENER_FILTERS) on a number that
-was never the real one.
-
-Fixed by carrying the real interval on the candidate (funding_interval_hours,
-new this round) and computing periods_per_year directly from it -- 24 /
-interval_hours * 365, see _funding_periods_per_year() -- as the one shared
-value funding_apr and funding_sd both read, the same sharing round 2 already
-established between them; only the formula behind that shared value has
-changed. is_hourly_funding is now purely a derived view of the interval (== 1),
-kept only because exclude_hourly_funding needs a boolean, not an hours value --
-it is no longer itself an independently stored fact, on either venue (see
-_hyperliquid_candidate()). fetch_binance()'s "absent from fundingInfo means the
-platform default" fallback (see its own comment) is unchanged and still
-applies -- live-dormant today, not dead, per the 0 absences above. A symbol
-whose interval is present but genuinely unusable (never observed live, but not
-a shape ruled out by fundingInfo's own documentation) resolves to None rather
-than being defaulted -- exactly like any other missing input in this module: it
-makes the candidate unscreenable for max_abs_funding_apr, max_funding_sd, and
-(while the switch is active) exclude_hourly_funding, never silently treated as
-an 8h symbol.
+Funding interval: the candidate carries the real settlement interval
+(funding_interval_hours), and both funding_apr and funding_sd are annualised from
+it through one shared periods-per-year value, 24 / interval_hours * 365, see
+_funding_periods_per_year(). Assuming 8h for every non-hourly symbol would be
+wrong: of 528 ordinary PERPETUAL contracts 417 settled every 4 hours, and of 190
+TRADIFI_PERPETUAL contracts 24 did (observed 2026-09-08), so their annualised
+figures would be understated by 2x -- e.g. a lastFundingRate of 0.00005 is 5.475%
+at 8h and 10.95% at 4h, which changes how it compares with max_abs_funding_apr.
+is_hourly_funding is a derived view of the interval (== 1), kept only because
+exclude_hourly_funding needs a boolean. A symbol absent from fundingInfo is on the
+documented platform default (none was absent when checked; the fallback stays). An
+interval that is present but unusable resolves to None rather than the default, and
+makes the candidate unscreenable for max_abs_funding_apr, max_funding_sd and
+(while the switch is active) exclude_hourly_funding.
 
 Unscreenable: screen() now has a third outcome besides passed and rejected. A
 candidate whose field for some ACTIVE filter is None cannot be judged against
@@ -183,33 +120,26 @@ screened zero candidates, or while any active-universe listing went unevaluated
 screen() to classify at all -- see "Unevaluated", directly below): see
 UnscreenableRun.
 
-Unevaluated (fix round 3): a fourth outcome, but not one screen() itself
-produces -- it describes a listing that never reached screen() as a candidate
-at all, so it cannot appear in passed, rejected_by, or unscreenable_by no matter
-how those are defined. contractType != 'PERPETUAL' silently excluding every
-Binance TRADIFI_PERPETUAL listing (see "Fix round 3" above) was one concrete way
-this happened; the general form -- comparing the active universe against what
-actually got fetched, rather than trusting a fetch filter to have returned
-everything it should have -- catches the next one too, whatever shape it takes
-(a new contract type, a delisted symbol, a venue rename), without being told
-about it individually. _unevaluated_symbols() computes it: the active-universe
-symbols for SCREENED_VENUES (the venues this module's main() always fetches --
-not Yahoo, which no fetch here has ever covered, a disclosed and separate scope
-gap) minus every symbol screen() actually classified. write_draft() refuses
-outright, before any write statement, while this set is non-empty -- the same
-precedent as the unscreenable guard, and deliberately not softened for the two
-conditions already known to make it non-empty today (233 unscreenable
-Hyperliquid candidates already block --write regardless; the 19 XYZ:* HIP-3
-sub-dex listings, a pre-existing and separately disclosed fetch_hyperliquid()
-scope gap, sit on a covered venue and so are correctly "unevaluated" too, not
-exempted just because that particular gap is already documented elsewhere).
+Unevaluated: a fourth outcome, but not one screen() itself produces -- it describes
+a listing that never reached screen() as a candidate at all, so it cannot appear in
+passed, rejected_by, or unscreenable_by no matter how those are defined. A fetch
+filter that is too narrow causes this (see "Contract types" above); comparing the
+active universe against what actually got fetched, rather than trusting the fetch
+to have returned everything it should have, also catches a new contract type, a
+delisted symbol or a venue rename without being told about each. _unevaluated_symbols()
+computes it: the active-universe symbols for SCREENED_VENUES (the venues main()
+always fetches -- not Yahoo, which no fetch here covers, a separate scope gap) minus
+every symbol screen() classified. write_draft() refuses outright, before any write
+statement, while this set is non-empty, like the unscreenable guard. The XYZ:* HIP-3
+sub-dex listings sit on a covered venue but are not fetched, so they are correctly
+reported as unevaluated.
 
 write_draft() never inserts or updates `listing` or `instrument`: a passing
 candidate whose storage_symbol has no existing listing is reported, not created --
-creating one here would bypass the wire-symbol resolution that task 5.1b exists to
+creating one here would bypass the wire-symbol resolution that task 5.1b of the universe scale-up plan exists to
 do, and a wrong wire symbol fails as an empty backfill rather than an error. It
 also never touches an existing listing's row, so it cannot reproduce the
-storage_symbol collision hole Task 3's review found in registry_seed (that hole
+storage_symbol collision hole possible in registry_seed (that hole
 was in code that inserts/updates `listing`; this code only ever SELECTs from it).
 """
 import argparse
@@ -233,7 +163,7 @@ HTTP_TIMEOUT_S = 15.0
 BINANCE_BASE_URL = 'https://fapi.binance.com'
 # Futures weight budget is 2400/min, not spot's 6000 (verified Phase 5). Spacing
 # every call -- bulk and per-symbol alike -- by this keeps the three per-symbol
-# calls this round adds nowhere near that ceiling even across ~500+ symbols.
+# calls this screener makes nowhere near that ceiling even across ~500+ symbols.
 BINANCE_SLEEP_S = 0.15
 # /fapi/v1/fundingRate's own max; 1000 records at the default 8h interval is
 # ~333 days of history, comfortably more than one funding cycle's worth of
@@ -242,10 +172,10 @@ BINANCE_FUNDING_HISTORY_LIMIT = 1000
 # Binance's documented platform default (Get Funding Rate Info): a symbol absent
 # from the bulk fundingInfo response is on this interval -- a verified venue
 # semantic, not a guess (see fetch_binance()'s own comment for the citation).
-# Fix round 4: used to actually resolve that absence to a real number so
+# Used to resolve that absence to a real number so
 # periods_per_year can be computed the same way regardless of whether a symbol's
 # interval came from fundingInfo directly or from this fallback -- see
-# _binance_candidate() and the module docstring's "Fix round 4" paragraph.
+# _binance_candidate() and the module docstring's "Funding interval" paragraph.
 BINANCE_DEFAULT_FUNDING_INTERVAL_HOURS = 8
 # The correlation window docs/CONTEXT.md's Cluster entry defines: "A correlation
 # group at rho >= 0.7 over 136 days of returns" (also 006-instrument-registry.sql's
@@ -254,44 +184,41 @@ BINANCE_DEFAULT_FUNDING_INTERVAL_HOURS = 8
 # _ann_vol_and_efficiency() below), because an annualised-volatility estimate is a
 # spread that gets MORE reliable with more daily observations, so asking it over
 # the same long window correlation clustering already uses is a defensible reuse,
-# not a re-decision. Fix round 1 also reused this number as efficiency_ratio's
-# window; fix round 2 undid that -- see EFFICIENCY_RATIO_WINDOW_DAYS below and the
-# module docstring's "Fix round 2" paragraph for why that reuse was wrong.
+# not a re-decision. efficiency_ratio must not reuse it: see
+# EFFICIENCY_RATIO_WINDOW_DAYS below and the module docstring's "Two measurement
+# windows" paragraph.
 CORRELATION_WINDOW_DAYS = 136
 # Kaufman's Efficiency Ratio is a SHORT-horizon trend measure, not a spread: for a
 # path that isn't monotonically trending, ER decays roughly as 1/sqrt(N) as the
 # window N grows, because a chopping price's total path length grows roughly with
-# N while its net displacement does not. Reusing CORRELATION_WINDOW_DAYS (136 days)
-# here was fix round 1's defect -- see the module docstring's "Fix round 2"
-# paragraph for the live BTCUSDT numbers and the full-sweep rejection count that
-# exposed it.
+# N while its net displacement does not, so CORRELATION_WINDOW_DAYS (136 days) is
+# too long here -- see the module docstring's "Two measurement windows" paragraph
+# for the live BTCUSDT numbers and rejection count.
 #
-# 30 is a deliberate choice for this round, not a recovered fact: unlike
+# 30 is a deliberate choice, not a recovered fact: unlike
 # CORRELATION_WINDOW_DAYS (cited verbatim in docs/CONTEXT.md's Cluster entry), no
 # artifact in this project records what window, if any, the original 2026-09-02
 # research used for an efficiency-ratio-shaped filter. 30 trading days is a
 # conventional short-to-medium trend-following lookback (on the order of a monthly
 # moving-average window), chosen for that statistical reason -- not by searching
-# for whatever window best reproduces this round's or any prior round's pass
+# for whatever window best reproduces a particular pass
 # count, which would fit the screener to its own output rather than measure
-# anything. See task-5-report.md's "Fix round 2" section for the reasoning and for
-# what this window actually produces against the seeded universe, reported
+# anything. What this window produces against the seeded universe is reported
 # as-measured rather than tuned.
 EFFICIENCY_RATIO_WINDOW_DAYS = 30
 # fetch_binance() makes exactly one klines call per symbol; it must not become two
 # just because ann_vol_pct and efficiency_ratio now read two different windows off
 # it. Fetching the longer of the two and slicing the shorter one out of it
 # afterward (see _ann_vol_and_efficiency()) keeps the per-symbol call count at
-# three, unchanged from fix round 1.
+# three.
 BINANCE_KLINES_LIMIT = max(CORRELATION_WINDOW_DAYS, EFFICIENCY_RATIO_WINDOW_DAYS)
 
 # Binance lists two contract types shaped like a USDT-margined perpetual:
 # 'PERPETUAL' (crypto) and 'TRADIFI_PERPETUAL' (tokenised equities/commodities/
 # indices -- AAPLUSDT, TSLAUSDT, SPYUSDT, XAUUSDT, and 186 more live on the venue
-# today, verified 2026-09-08). Fix round 3: fetch_binance() accepted only the
-# first for two rounds, silently excluding the second in its entirety -- every
-# equity/commodity/index listing in the seeded universe is one of these. See the
-# module docstring's "Fix round 3" paragraph.
+# today, verified 2026-09-08). Both must be accepted: every equity/commodity/index
+# listing in the seeded universe is of the second type. See the module docstring's
+# "Contract types" paragraph.
 BINANCE_ACCEPTED_CONTRACT_TYPES = ('PERPETUAL', 'TRADIFI_PERPETUAL')
 
 HYPERLIQUID_URL = 'https://api.hyperliquid.xyz/info'
@@ -300,15 +227,14 @@ HYPERLIQUID_URL = 'https://api.hyperliquid.xyz/info'
 # "The funding rate on Hyperliquid is paid every hour ... funding is paid every
 # hour at one eighth of the computed rate for each hour." This also corroborates
 # _hyperliquid_candidate()'s funding_apr math below, which has annualised
-# ctx['funding'] as an hourly rate (x24x365) since round 0. A real, venue-wide
-# measurement of the settlement interval, not a per-symbol guess -- see rule 2 of
-# the fix-round brief. Fix round 4: is_hourly_funding is derived from this
+# ctx['funding'] as an hourly rate (x24x365). A real, venue-wide measurement of
+# the settlement interval, not a per-symbol guess. is_hourly_funding is derived from this
 # (== 1) rather than stored as its own independent fact, the same "carry the
 # interval, derive the boolean" shape the Binance side now has -- see
 # _hyperliquid_candidate() and _binance_candidate().
 HYPERLIQUID_FUNDING_INTERVAL_HOURS = 1
 
-# Canonical order, matching the table in the task brief. Used both for the order in
+# Canonical order, matching the order of the screening specification. Used both for the order in
 # which screen() checks a candidate and for stable report printing.
 FILTER_NAMES = (
     'min_oi_usd',
@@ -328,7 +254,7 @@ DRAFT_MEMBER_TIER = 'C'
 DRAFT_MEMBER_BAR_COUNT = 0
 
 # The two venues main() unconditionally fetches every run -- there is no flag to
-# screen only one. Fix round 3's general guard (see _unevaluated_symbols() and
+# screen only one. The unevaluated guard (see _unevaluated_symbols() and
 # the module docstring's "Unevaluated" paragraph) compares the active universe
 # against what was actually evaluated, scoped to these venues: a Yahoo listing
 # (no fetch in this module has ever covered that venue, a disclosed and separate
@@ -420,11 +346,11 @@ def fetch_binance(limit: int | None = None) -> list:
     # absent here is on the platform default (BINANCE_DEFAULT_FUNDING_INTERVAL_HOURS,
     # today 8h) -- that is a documented venue semantic, not a placeholder, applied
     # below via the funding_interval_hours_by_symbol.get(symbol, ...) default.
-    # Verified live (fix round 3, reconfirmed fix round 4): every TRADING+USDT
+    # Verified live: every TRADING+USDT
     # symbol on the venue today, TRADIFI_PERPETUAL and ordinary PERPETUAL alike,
     # is actually present here (0 absences observed) -- this branch is
     # live-dormant, not dead: it is still the documented fallback if that ever
-    # changes, so it stays. See the module docstring's "Fix round 4" paragraph
+    # changes, so it stays. See the module docstring's "Funding interval" paragraph
     # for what the real, present intervals are and how they are now used.
     funding_info = _http_get_json(f'{BINANCE_BASE_URL}/fapi/v1/fundingInfo')
     time.sleep(BINANCE_SLEEP_S)
@@ -451,7 +377,7 @@ def fetch_binance(limit: int | None = None) -> list:
     candidates = []
     for symbol_info, ticker, premium in to_fetch:
         symbol = symbol_info['symbol']
-        # Fix round 4: resolved to the real value right here, not left as a raw
+        # Resolved to the real value right here, not left as a raw
         # maybe-None for _binance_candidate() to interpret -- absence from
         # fundingInfo means the documented platform default (see the comment on
         # the fundingInfo call above), applied with a plain dict-.get() default so
@@ -461,7 +387,7 @@ def fetch_binance(limit: int | None = None) -> list:
         funding_interval_hours = funding_interval_hours_by_symbol.get(
             symbol, BINANCE_DEFAULT_FUNDING_INTERVAL_HOURS)
         # A handful of real, currently-live Binance perpetuals carry non-ASCII
-        # symbol names (e.g. the CN-market memecoins seen in round 0's live output:
+        # symbol names (e.g. the CN-market memecoins seen in live output:
         # "币安人生USDT", "牛来USDT") -- quote() percent-encodes
         # them so http.client's request-line ASCII encode doesn't raise. The three
         # bulk calls above never hit this because none of them puts a symbol in a URL.
@@ -485,16 +411,13 @@ def fetch_binance(limit: int | None = None) -> list:
 def _funding_periods_per_year(interval_hours):
     """
     The number of funding periods in a year for a real settlement interval, in
-    hours: 24 / interval_hours periods per day, times 365 days. Fix round 4:
-    shared by funding_apr and funding_sd in _binance_candidate() -- computed
+    hours: 24 / interval_hours periods per day, times 365 days. Shared by
+    funding_apr and funding_sd in _binance_candidate() -- computed
     here once, in one place, so the two can never drift by deriving it two
-    different ways (the same single-variable sharing round 2 already
-    established between them; only the formula behind that shared value has
-    changed). Replaces a binary that assumed every non-hourly symbol settled on
-    the 8h platform default -- see the module docstring's "Fix round 4"
-    paragraph for the live distribution that made that assumption wrong for
-    most candidates (417 of 528 ordinary PERPETUAL contracts, 24 of 190
-    TRADIFI_PERPETUAL, settle every 4h, not 8h).
+    different ways. It does not assume 8h for every non-hourly symbol -- see the
+    module docstring's "Funding interval" paragraph for the live distribution
+    (417 of 528 ordinary PERPETUAL contracts, 24 of 190 TRADIFI_PERPETUAL, settle
+    every 4h, not 8h).
 
     None in, None out: an interval that could not be measured (see
     _binance_candidate()) yields no periods_per_year -- never a guessed one.
@@ -514,9 +437,8 @@ def _annualised_funding_sd(rates: list, periods_per_year: float):
     scaling, which is correct for a mean rate but would overstate a spread.
 
     None with fewer than two rates: a standard deviation needs at least two points
-    to mean anything, and a guessed number here is exactly what this fix round
-    exists to remove. This is what max_funding_sd was always meant to measure.
-    None periods_per_year (fix round 4: a genuinely unavailable funding interval,
+    to mean anything, and a guessed number is not acceptable here. This is what max_funding_sd was always meant to measure.
+    None periods_per_year (a genuinely unavailable funding interval,
     never substituted -- see _binance_candidate()) also yields None, for the same
     reason: no real periods_per_year means no real annualisation.
     """
@@ -531,7 +453,8 @@ def _ann_vol_and_efficiency(closes: list):
     BINANCE_KLINES_LIMIT bars -- fewer for a recently-listed symbol). The two
     statistics deliberately read two different windows off this one series -- see
     CORRELATION_WINDOW_DAYS's and EFFICIENCY_RATIO_WINDOW_DAYS's own comments, and
-    the module docstring's "Fix round 2" paragraph, for why they must not share one.
+    the module docstring's "Two measurement windows" paragraph, for why they must not
+    share one.
 
     ann_vol_pct is the population standard deviation of daily returns over the
     FULL series passed in, annualised by sqrt(365) -- the same sqrt(365) convention
@@ -548,7 +471,7 @@ def _ann_vol_and_efficiency(closes: list):
     already has for a young symbol; the len(closes) < 2 guard below still applies
     to that shorter slice). Naturally in [0, 1], because the total path length can
     never be less than the net displacement -- the same property the single-bar
-    |close-open|/(high-low) proxy round 0 used had.
+    |close-open|/(high-low) proxy has.
 
     (None, None) with fewer than two closes: no return, and therefore no
     measurement, can be taken from a single price.
@@ -578,7 +501,7 @@ def _binance_candidate(symbol_info: dict, ticker: dict, premium: dict, now_ms: f
     mark_price = float(premium['markPrice'])
     funding_rate = float(premium.get('lastFundingRate') or 0.0)
 
-    # Fix round 4: funding_interval_hours is the real settlement interval, in
+    # funding_interval_hours is the real settlement interval, in
     # hours, not a binary. fetch_binance() has already resolved "absent from
     # fundingInfo" to BINANCE_DEFAULT_FUNDING_INTERVAL_HOURS before calling this
     # function (see its own comment for the citation) -- so a None reaching this
@@ -587,7 +510,7 @@ def _binance_candidate(symbol_info: dict, ticker: dict, premium: dict, now_ms: f
     # fundingInfo's own documentation rules out) is treated the same defensive
     # way. Either case is never substituted with the platform default, which
     # specifically means "absent from the list" -- see the module docstring's
-    # "Fix round 4" paragraph.
+    # "Funding interval" paragraph.
     if funding_interval_hours is not None and funding_interval_hours <= 0:
         funding_interval_hours = None
     # One periods_per_year, shared by funding_apr and funding_sd below, so the two
@@ -616,29 +539,25 @@ def _binance_candidate(symbol_info: dict, ticker: dict, premium: dict, now_ms: f
         'oi_usd': oi_usd,
         'vol_usd_24h': quote_volume,
         'history_days': history_days,
-        # Fix round 2 first made this share funding_sd's periods_per_year instead
-        # of hardcoding the platform-default 8h/3-per-day interval regardless of
-        # is_hourly_funding. Fix round 4: that shared periods_per_year is now
-        # itself derived from the real interval (see _funding_periods_per_year())
-        # rather than a hardcoded hourly/8h binary -- None exactly when
-        # funding_interval_hours is (a genuinely unavailable interval, never
-        # substituted), so funding_apr is unmeasured, not guessed, in that case.
+        # Shares funding_sd's periods_per_year, derived from the real interval (see
+        # _funding_periods_per_year()) -- None exactly when funding_interval_hours
+        # is, so funding_apr is unmeasured, not guessed, in that case.
         'funding_apr': funding_rate * periods_per_year * 100.0 if periods_per_year is not None else None,
         'funding_sd': funding_sd,
         'ann_vol_pct': ann_vol_pct,
         'efficiency_ratio': efficiency_ratio,
         'is_hourly_funding': is_hourly_funding,
-        # Fix round 3: the raw exchangeInfo contract type, now that both
+        # The raw exchangeInfo contract type, since both
         # 'PERPETUAL' and 'TRADIFI_PERPETUAL' are accepted (see
         # BINANCE_ACCEPTED_CONTRACT_TYPES) -- carried through so a reader of the
         # output, or a future filter, can tell them apart. Never read by
         # screen() itself.
         'contract_type': symbol_info['contractType'],
-        # Fix round 4: the real settlement interval, in hours, that
+        # The real settlement interval, in hours, that
         # is_hourly_funding and periods_per_year both derive from -- carried
         # through so a reader of the output can see the real number instead of
         # just the hourly/not-hourly binary. See the module docstring's
-        # "Fix round 4" paragraph.
+        # "Funding interval" paragraph.
         'funding_interval_hours': funding_interval_hours,
     }
 
@@ -649,7 +568,7 @@ def _binance_candidate(symbol_info: dict, ticker: dict, premium: dict, now_ms: f
 
 def fetch_hyperliquid(limit: int | None = None) -> list:
     """
-    One call, scoped to the main perp dex (the brief's one documented payload
+    One call, scoped to the main perp dex (its one documented payload
     carries no `dex` field) -- HIP-3 sub-dexes such as `xyz:*` are not enumerated
     by this fetch; see the module docstring. Do NOT add submitBatchJobs-style
     per-asset calls here: a single metaAndAssetCtxs call already returns every
@@ -677,39 +596,32 @@ def _hyperliquid_candidate(asset: dict, ctx: dict) -> dict:
         # openInterest is coin-denominated on this endpoint; markPx converts it to USD.
         'oi_usd': float(ctx.get('openInterest') or 0.0) * mark_px,
         'vol_usd_24h': float(ctx.get('dayNtlVlm') or 0.0),
-        # No listing-date field on this endpoint, and no other endpoint is in this
-        # round's authorised scope for Hyperliquid -- refused (None), not round 0's
-        # "generous constant" (1000 days, comfortably clear of min_history_days for
-        # every candidate, every run: a guess dressed as data, exactly what "measure,
-        # or refuse" exists to remove).
+        # No listing-date field on this endpoint and no other source is fetched for
+        # Hyperliquid -- refused (None). A generous constant would clear
+        # min_history_days for every candidate: a guess dressed as data.
         'history_days': None,
         'funding_apr': funding_hourly * 24 * 365 * 100.0,
-        # One point in time, same limitation Binance's premiumIndex-only funding_apr
-        # has -- but Binance now has a real fundingRate-history call in scope to
-        # measure a real funding_sd from (see _binance_candidate). No equivalent
-        # per-symbol funding-history endpoint is in this round's authorised scope
-        # for Hyperliquid, so this stays refused (None), not round 0's hardcoded 0.0.
+        # One point in time only. Binance's funding_sd is measured from its
+        # fundingRate history (see _binance_candidate); no per-symbol history is
+        # fetched for Hyperliquid, so this is refused (None), not set to 0.0.
         'funding_sd': None,
         # Real, not a placeholder: an actual day-over-day markPx/prevDayPx move,
         # annualised. This needs no candle series, so it is unaffected by
-        # candleSnapshot's uncharacterizable windowing (Phase 5 handoff) and stays
-        # exactly as round 0 computed it.
+        # candleSnapshot's uncharacterizable windowing (Phase 5 handoff).
         'ann_vol_pct': day_move_pct * math.sqrt(365),
         # Kaufman's Efficiency Ratio needs a real multi-day price series. The only
         # candidate source is candleSnapshot, whose windowing the Phase 5 handoff
         # documents as "not characterizable" -- deterministic, but with no coherent
-        # rule, and load-bearing rather than a performance knob. Refused (None), not
-        # round 0's HYPERLIQUID_ASSUMED_EFFICIENCY_RATIO=0.5 constant, which passed
-        # or rejected all 233 candidates identically and was one of the five
-        # filters this fix round exists to repair.
+        # rule, and load-bearing rather than a performance knob. Refused (None): a
+        # constant would pass or reject every candidate identically.
         'efficiency_ratio': None,
-        # Fix round 4: derived from the interval (== 1), not stored independently
+        # Derived from the interval (== 1), not stored independently
         # -- the same "carry the interval, derive the boolean" shape the Binance
         # side now has (see _binance_candidate()). Confirmed hourly settlement --
         # see HYPERLIQUID_FUNDING_INTERVAL_HOURS above for the citation. A real,
         # venue-wide measurement, not a per-symbol guess.
         'is_hourly_funding': HYPERLIQUID_FUNDING_INTERVAL_HOURS == 1,
-        # Fix round 3: a cited, venue-wide fact, not a per-candidate guess or a
+        # A cited, venue-wide fact, not a per-candidate guess or a
         # live fetch -- same category as HYPERLIQUID_FUNDING_INTERVAL_HOURS above.
         # This fetch is main-dex only (see this function's own docstring), and
         # Hyperliquid's main dex lists nothing but standard linear crypto
@@ -717,7 +629,7 @@ def _hyperliquid_candidate(asset: dict, ctx: dict) -> dict:
         # instead. A TRADIFI-shaped contract on this venue, if one existed, would
         # live on a HIP-3 sub-dex, already out of this fetch's scope entirely.
         'contract_type': 'PERPETUAL',
-        # Fix round 4: the same cited fact as HYPERLIQUID_FUNDING_INTERVAL_HOURS
+        # The same cited fact as HYPERLIQUID_FUNDING_INTERVAL_HOURS
         # above, carried through as its own candidate field now that
         # funding_interval_hours exists in the shared candidate contract (see
         # _binance_candidate()) -- reads the same module constant is_hourly_
@@ -793,7 +705,7 @@ def _unscreenable_symbols(result: ScreenResult) -> set:
 
 
 def _evaluated_symbols(result: ScreenResult) -> set:
-    """Fix round 3: every symbol screen() actually classified, across all three
+    """Every symbol screen() actually classified, across all three
     of its outcomes. screen() partitions each input candidate into exactly one
     of passed/rejected_by/unscreenable_by (see screen()'s own docstring), so this
     union already excludes overlap by construction -- pinned directly by
@@ -810,7 +722,7 @@ def _evaluated_symbols(result: ScreenResult) -> set:
 
 
 def _unevaluated_symbols(result: ScreenResult, active_symbols: set) -> set:
-    """Fix round 3's general guard: active-universe listings (`active_symbols`,
+    """The general guard: active-universe listings (`active_symbols`,
     scoped by the caller to SCREENED_VENUES) that never appeared as a candidate
     at all -- the fourth, worse outcome, distinct from both rejected (screen()
     saw it and a threshold failed) and unscreenable (screen() saw it but a
@@ -916,9 +828,9 @@ def write_draft(conn, result: ScreenResult, run_id: str) -> WriteDraftResult:
     SELECTs from `listing` (to find the id to attach a member to). A passing
     candidate with no existing listing is collected into unmatched_symbols and
     reported, never created -- creating one here would bypass the wire-symbol
-    resolution that task 5.1b exists to do, and a wrong wire symbol fails as an
+    resolution that task 5.1b of the universe scale-up plan exists to do, and a wrong wire symbol fails as an
     empty backfill rather than an error. Because it never writes `listing`, it
-    cannot reproduce the storage_symbol collision hole Task 3's review found in
+    cannot reproduce the storage_symbol collision hole possible in
     registry_seed (that hole is in code that inserts/updates `listing`; there is
     no such statement anywhere in this function).
     """
@@ -997,8 +909,8 @@ def _active_universe_symbols(conn, venues: tuple | None = None) -> set:
     report, which deliberately still shows Yahoo and HIP-3 sub-dex listings as
     "not in this run" even though nothing in this module ever fetches them: a
     disclosed, structural scope gap, not what the `venues` form below exists to
-    catch. With `venues` given, restricted to WHERE venue = ANY(venues) -- fix
-    round 3's write_draft() guard calls this with SCREENED_VENUES so a listing on
+    catch. With `venues` given, restricted to WHERE venue = ANY(venues) -- the
+    write_draft() guard calls this with SCREENED_VENUES so a listing on
     a venue this module's fetches never cover at all (Yahoo; any future venue) is
     correctly treated as out of scope rather than reported as a silent omission
     -- see _unevaluated_symbols()."""
@@ -1049,7 +961,7 @@ def _print_symmetric_difference(passed_symbols: set, active_symbols: set) -> Non
 
 
 def _print_unevaluated_report(unevaluated: set) -> None:
-    """Fix round 3's fourth outcome, distinct from both 'rejected' (screen() saw
+    """The fourth outcome, distinct from both 'rejected' (screen() saw
     the candidate and a threshold failed) and 'unscreenable' (screen() saw the
     candidate but a required input was missing): an active-universe listing, for
     SCREENED_VENUES, that never became a candidate at all. See

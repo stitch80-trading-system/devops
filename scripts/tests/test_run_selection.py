@@ -1,5 +1,5 @@
 """
-run_selection.py: the Phase 7 selection CLI (task 12b). Builds
+run_selection.py: the Phase 7 selection CLI. Builds
 instrument_best_config from a finished sweep's backtest_result rows.
 
 Two testing styles, matching this directory's own split (see test_run_sweep.py's

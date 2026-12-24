@@ -7,7 +7,7 @@ NONE-x__EMR cell (already materialised as the 640,826-row
 enriched_klines_backtest dataset) and runs the remaining 89.
 
 Budget ~3.5 minutes per key, so ~5 hours for a full sweep -- NOT the ~2.4 hours
-Stage A's 69 s replay timing implied, because Stage A timed only the first half.
+an earlier 69 s replay timing implied, because it covered only the first half.
 Measured end to end on ATR-x__EMR: 113 s for the engine to consume all 719,510
 input messages and settle its output topic, then ~78 s more for the sink to load
 640,818 staging rows, export them and tear itself down.
@@ -19,8 +19,8 @@ a throwaway topic is never consumed and the real table cannot be polluted.
 Per replay: clean the identity, run, wait for completion, export signals, delete
 the topic. 90 topics at ~642k records each would be tens of GB against 67 GB
 free, so the topic goes as soon as its signals are out. Candles are identical
-across replays -- the input never changes -- so they are exported ONCE, via the
-Step 6 bash recipe (docker exec psql \\COPY), not through this module.
+across replays -- the input never changes -- so they are exported ONCE, with a
+manual docker exec psql \\COPY, not through this module.
 
 Config override mechanism -- verified against
 trading-data-processing-core/src/main/resources/application.conf and the
@@ -94,12 +94,14 @@ TOGGLE_PROP = {
     'V': 'app.ema-wave.entry.volume-confirmation',
 }
 
-ENGINE = ('/Users/stitch80/TradingSystem/trading-data-processing-core/build/install/'
-          'trading-data-processing-core/bin/trading-data-processing-core')
+# The engine repo is expected to be checked out next to this one.
+ENGINE = str(pathlib.Path(__file__).resolve().parents[2]
+             / 'trading-data-processing-core' / 'build' / 'install'
+             / 'trading-data-processing-core' / 'bin' / 'trading-data-processing-core')
 BOOT = 'kafka-1:9090'                  # bootstrap as seen FROM INSIDE containers
 CONNECT_HOST = 'localhost:8083'        # Kafka Connect REST API, from the host
 
-# Step 5 (Option A): clone this connector's config for each replay's staging
+# Clone this connector's config for each replay's staging
 # sink rather than reimplementing its Avro field-rename map by hand.
 SOURCE_SINK = 'enriched-klines-backtest-sink'
 STAGING_TABLE = 'enriched_klines_backtest_staging'
@@ -144,7 +146,7 @@ SINK_ROW_FLOOR_FRACTION = 0.80
 # every record still commits one short of the log end: LAG sits at exactly 1 per
 # partition and never falls. Measured on the ATR-x__EMR verification replay --
 # p0 256750/256751, p1 168377/168378, p2 217621/217622, every LAG 1, with the
-# staging table already converged. (The first review round saw the same thing,
+# staging table already converged. (An earlier run saw the same thing,
 # "the sink's consumer lag fall to 3", and read it as noise.)
 #
 # sink_consumed_all spends this as `expected_partitions * SINK_CONTROL_SLACK_PER_PARTITION`
@@ -161,10 +163,10 @@ SINK_ROW_FLOOR_FRACTION = 0.80
 # LAG 0, measured).
 SINK_CONTROL_SLACK_PER_PARTITION = 2
 
-# Exact column order the OVERRIDE requires: two leading columns (symbol,
-# interval) beyond the ten the brief listed, because one signals.csv holds all
-# 222 series for a config and later tasks group by symbol and interval.
-# load_signals (Task 2) reads columns by name via csv.DictReader, so the extra
+# Exact column order of the export: two leading columns (symbol,
+# interval) beyond the ten analyzer columns, because one signals.csv holds all
+# 222 series for a config and later steps group by symbol and interval.
+# load_signals (backtest-analyzer) reads columns by name via csv.DictReader, so the extra
 # leading columns are ignored by it and break nothing.
 EXPORT_COLUMNS = ('symbol', 'interval', 'open_time', 'signal', 'signal_type',
                   'close', 'sl_strategy', 'sl_pct', 'sl_price', 'sl_atr_price',
@@ -646,7 +648,7 @@ def cleanup_topics(app_id, out_topic, wait_gone=False):
     A Streams app also creates its own topics -- at minimum
     {app_id}-indicator-state-backtest-changelog for the indicator state store
     -- named by prefixing the application id, not just the one topic this
-    driver chose. Two from an earlier Stage A timing run
+    driver chose. Two from an earlier timing run
     (phase7-stageA-timing[2]-indicator-state-backtest-changelog) were found
     still sitting in the cluster while this driver was being built, leaked
     exactly because nothing ever deleted anything but the named out_topic.
@@ -849,7 +851,7 @@ def wait_for_replay(proc, app_id, out_topic, in_total, in_partitions,
     producing nothing.
 
     Stability is separate and still necessary: lag zero means the INPUT is
-    consumed, not that the output is flushed. Two Stage A runs over identical
+    consumed, not that the output is flushed. Two earlier runs over identical
     input gave 642,217 and 642,199 records; the short one stopped 15 s after lag
     hit zero with 18 records still in the producer pipeline.
 
@@ -885,7 +887,7 @@ def wait_for_replay(proc, app_id, out_topic, in_total, in_partitions,
 
 
 def shutdown(proc):
-    """SIGTERM and let Kafka Streams flush. Stage A lost 18 records to a
+    """SIGTERM and let Kafka Streams flush. An earlier run lost 18 records to a
     kill -9 five seconds behind a SIGTERM.
 
     Idempotent -- safe to call twice, which matters now that the happy path

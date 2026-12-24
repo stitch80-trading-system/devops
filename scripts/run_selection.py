@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Phase 7 selection CLI (task 12b): turns one sweep's backtest_result rows into
+Phase 7 selection CLI: turns one sweep's backtest_result rows into
 instrument_best_config, at six granularities.
 
 selection.py (backtest-analyzer/ema_wave/selection.py) owns every guard and the
@@ -116,7 +116,7 @@ import selection  # noqa: E402  -- backtest-analyzer/ema_wave/selection.py
 # failing long before that drift reached production.
 MIN_TRADES = 20
 
-# The publish gate (spec, task 12b): overrides_verified needs the TEST-window pooled
+# The publish gate: overrides_verified needs the TEST-window pooled
 # profit factor to clear this AND MIN_TEST_TRADES independent test trades. Never
 # applied to train figures -- a config's own training score never gates its own
 # publication, only its out-of-sample score does.
@@ -238,7 +238,7 @@ def _scope_matches(row, level, scope_key):
     selection._scope_key is reused directly for L2-L5 -- never re-expressed --
     including for its L5 behaviour (an f-string, not a split, so a colon inside a
     real storage_symbol like XYZ:AAPL is handled correctly). L0 and L1 both use
-    scope_key='*' (per the task spec), which always matches; L0 is handled here
+    scope_key='*' which always matches; L0 is handled here
     explicitly (short-circuited before ever calling selection._scope_key) because
     that function only recognises 'L1'..'L5' and raises KeyError on 'L0' via its
     _SCOPE_FIELD_BY_LEVEL lookup."""

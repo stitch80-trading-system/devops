@@ -1,8 +1,8 @@
 """
 Shared fixtures for the registry test suite.
 
-scratch_db and clean used to be defined once per test module. Task 3 needed the
-same throwaway-database fixture that Task 2 already had, and copying it into a
+scratch_db and clean used to be defined once per test module. A second module needed the
+same throwaway-database fixture, and copying it into a
 second file would have been the "same rule written twice" failure this project
 has hit four times (see the Phase 6 handoff, section 7). So it lives here once,
 and every test module in this directory picks it up automatically.
@@ -29,7 +29,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 # docstring). Added here, once, rather than as an import-order-dependent side
 # effect of some test module happening to `import run_sweep` first (which
 # would make a cross-repo import in, say, test_results_db.py silently depend
-# on pytest's collection order): task-11-brief.md's boundary test needs
+# on pytest's collection order): the results_db/selection boundary test needs
 # `import selection` (backtest-analyzer/ema_wave/selection.py) from
 # test_results_db.py, which otherwise has no reason to load anything
 # analyzer-side.
@@ -46,26 +46,26 @@ MIGRATIONS = [_INIT / '006-instrument-registry.sql',
               _INIT / '009-best-config-concentration.sql']
 MIGRATION = MIGRATIONS[0]      # kept: test_migration_006 reads this name
 
-# No default DSN, ever -- the real password is a 20-character secret in
+# No default DSN, ever -- the real password lives in
 # docker/.env (TIMESCALEDB_PASSWORD), which is git-ignored precisely so it is never
 # committed. A hardcoded fallback here would be a second place for that password to
 # leak from. Build the DSN in your shell instead:
 #   export REGISTRY_ADMIN_DSN="postgresql://trading:$(grep -E '^TIMESCALEDB_PASSWORD=' docker/.env | cut -d= -f2-)@localhost:5432/trading_data"
+# Without it, only the tests that request a database are skipped (see scratch_db).
 ADMIN_DSN = os.environ.get('REGISTRY_ADMIN_DSN')
-if not ADMIN_DSN:
-    pytest.skip(
-        "REGISTRY_ADMIN_DSN is not set -- there is no default. Construct it from the "
-        "real password in docker/.env (TIMESCALEDB_PASSWORD), e.g.:\n"
-        "  export REGISTRY_ADMIN_DSN=\"postgresql://trading:"
-        "$(grep -E '^TIMESCALEDB_PASSWORD=' docker/.env | cut -d= -f2-)"
-        "@localhost:5432/trading_data\"",
-        allow_module_level=True,
-    )
 
 
 @pytest.fixture(scope='module')
 def scratch_db():
     """A fresh database per test module. Never touches trading_data's own tables."""
+    if not ADMIN_DSN:
+        pytest.skip(
+            "REGISTRY_ADMIN_DSN is not set -- there is no default. Construct it from the "
+            "real password in docker/.env (TIMESCALEDB_PASSWORD), e.g.:\n"
+            "  export REGISTRY_ADMIN_DSN=\"postgresql://trading:"
+            "$(grep -E '^TIMESCALEDB_PASSWORD=' docker/.env | cut -d= -f2-)"
+            "@localhost:5432/trading_data\""
+        )
     name = f'registry_test_{uuid.uuid4().hex[:12]}'
     admin = psycopg2.connect(ADMIN_DSN)
     admin.autocommit = True

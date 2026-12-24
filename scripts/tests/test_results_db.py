@@ -181,7 +181,7 @@ def test_infinite_profit_factor_is_stored_as_jsonb_null_not_a_text_token(scratch
     outright (InvalidTextRepresentation: Token "Infinity" is invalid).
 
     Originally fixed by storing the TEXT token 'Infinity' (a JSON string).
-    task-11-brief.md CRITICAL: that was the wrong replacement -- a string-typed
+    That was the wrong replacement -- a string-typed
     profit_factor round-trips out of Postgres as the Python str 'Infinity',
     and ema_wave.selection._survives_guards' `math.isfinite(pf)` raises
     TypeError on a str, so the ~1M rows this sweep produces were not readable
@@ -224,7 +224,7 @@ def test_negative_infinity_and_nan_are_also_sanitized_and_nested(scratch_db):
 
 def test_infinite_profit_factor_round_trips_through_results_db_and_survives_guards(scratch_db):
     """
-    Task 11 CRITICAL finding, the actual boundary test: neither this file's
+    The actual boundary test: neither this file's
     own stored-form assertions (Python floats in, a DB row's shape checked)
     nor test_selection.py's guard tests (in-memory Python floats/None, never
     touching a DB) cross the seam where results_db writes and selection.py
@@ -263,8 +263,8 @@ def test_infinite_profit_factor_round_trips_through_results_db_and_survives_guar
 
 def test_1000_rows_insert_in_one_statement(scratch_db):
     """
-    Row-at-a-time across ~1M rows would be unusably slow (the brief's own
-    scale warning) -- insert_results must batch via execute_values, not loop
+    Row-at-a-time across ~1M rows would be unusably slow at the sweep's
+    scale -- insert_results must batch via execute_values, not loop
     calling cur.execute() per row. Proven here by counting actual execute()
     calls on the real cursor (via a cursor_factory subclass -- psycopg2
     cursor instances have no __dict__, so a plain `cur.execute = spy`
@@ -369,7 +369,7 @@ def test_delete_export_rows_is_scoped_to_its_own_run(scratch_db):
 
 def test_distinct_export_keys_reflects_what_was_actually_inserted(scratch_db):
     """
-    Task 11 IMPORTANT finding: close_run must not fire on the progress
+    close_run must not fire on the progress
     file's say-so alone. distinct_export_keys is the DB-side half of the
     fix -- the ground truth run_sweep.check_run_complete compares against
     discover_exports' own output before allowing close_run to run.

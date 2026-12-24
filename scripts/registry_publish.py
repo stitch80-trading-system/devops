@@ -1,6 +1,6 @@
 """
 Publishes the active instrument-registry version to the compacted Kafka topic
-`config.instruments`, so the Kotlin Signal Engine (Task 7) can build its
+`config.instruments`, so the Kotlin Signal Engine (trading-data-processing-core) can build its
 per-symbol EMA Wave overrides straight from the registry instead of from
 application.conf. Stdlib + psycopg2 + confluent-kafka + fastavro only, mirroring
 data-downloader/load_to_kafka.py's house pattern for Avro over Schema Registry
@@ -8,7 +8,7 @@ data-downloader/load_to_kafka.py's house pattern for Avro over Schema Registry
 struct.pack, schema registered with a raw HTTP POST) rather than
 confluent_kafka.avro/AvroProducer, which nothing else in this project uses.
 
-One record per row of the `active_universe` view (Task 2) -- one per (listing,
+One record per row of the `active_universe` view (migration 006) -- one per (listing,
 interval), NOT one per listing: XYZ:GOLD is Tier A at 4h and Tier C at 1d, and
 both are separate records with separate tier/bar_count/overrides. Key is
 "<storage_symbol>:<interval>", a plain string -- byte-for-byte what
@@ -171,7 +171,7 @@ def _build_record(row: dict) -> dict:
     trusting 006-instrument-registry.sql:136's NOT NULL DEFAULT '{}'::jsonb to
     always hold: json.dumps(None) would otherwise silently produce the string
     "null" instead of raising, which is valid JSON but not a JSON object, and
-    Task 7's HOCON parser would choke on it. This guard is what keeps every
+    the engine's HOCON parser would choke on it. This guard is what keeps every
     no-override record's "{}" correct independently of that schema
     constraint, not the constraint itself."""
     if row['strategy_overrides'] is None:
