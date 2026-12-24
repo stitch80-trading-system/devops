@@ -57,7 +57,7 @@ groups:
       # completely normal quiet gaps between candle closes. Re-tune in Phase 5, once
       # the 94-instrument universe makes candles dense enough for a tighter window.
       - alert: NoCandlesIngested
-        expr: increase(processing_candles_total{type="processed"}[2h]) == 0
+        expr: sum(increase(processing_candles_total{type="processed"}[2h])) == 0
         for: 15m
         labels: { severity: warning }
         annotations:
