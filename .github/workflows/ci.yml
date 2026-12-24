@@ -4,6 +4,8 @@ on:
   push:
     branches: [develop, main]
   pull_request:
+  # Lets the checks be started by hand from the Actions tab.
+  workflow_dispatch:
 
 permissions:
   contents: read
