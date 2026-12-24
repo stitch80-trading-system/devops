@@ -55,6 +55,10 @@ jobs:
 
   test:
     name: Python tests
+    # This job checks out four sibling repositories, and its token can read them only
+    # when they are public. While this repository is private the job is skipped, so
+    # it shows as not run and not as passed.
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -77,9 +81,7 @@ jobs:
           --health-retries 20
     steps:
       # The scripts and their tests read code and data from sibling repositories by
-      # relative path, so the repositories are checked out side by side. These
-      # checkouts need the sibling repositories to be public: the job's token can
-      # only read this repository otherwise.
+      # relative path, so the repositories are checked out side by side.
       - uses: actions/checkout@v7
         with:
           path: devops
